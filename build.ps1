@@ -36,7 +36,7 @@ $kclfDir = Join-Path $PSScriptRoot 'module\kclf'
 # Clang's operand-width warning. Keep that compatibility exception scoped to
 # these vendor units; do not modify the user's KernelPatch headers.
 if (!$OverlayOnly) {
-    foreach ($name in @('kclf','kclf_exec','kclf_compat','kclf_elf','kclf_manual','kclf_codegen')) {
+    foreach ($name in @('kclf','kclf_exec','kclf_compat','kclf_elf','kclf_manual','kclf_file','kclf_codegen')) {
         $object = Join-Path $out ($name + '.o')
         & $clang @flags @includes ('-I' + $kclfDir) -DUROV_KCLF_EMBEDDED `
             -Wno-unused-parameter -Wno-asm-operand-widths -fno-strict-aliasing `
@@ -44,6 +44,11 @@ if (!$OverlayOnly) {
         if ($LASTEXITCODE -ne 0) { throw "Compile failed for $name" }
         $objects += $object
     }
+    $tlsObject = Join-Path $out 'kclf_tls.o'
+    & $clang --target=aarch64-none-elf @includes ('-I' + $kclfDir) `
+        -c (Join-Path $kclfDir 'kclf_tls.S') -o $tlsObject
+    if ($LASTEXITCODE -ne 0) { throw 'Compile failed for kclf_tls' }
+    $objects += $tlsObject
 }
 & $linker -r -o (Join-Path $out 'urov-z.kpm') @objects
 if ($LASTEXITCODE -ne 0) { throw 'KPM link failed' }

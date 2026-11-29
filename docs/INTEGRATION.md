@@ -1,5 +1,7 @@
 # UROV / KCLF / Dobby 实现与应用内复测
 
+当前内置 KCLF 为 1.6.5；更新实现与证据见 [迁移记录](KCLF-1.6.5-MIGRATION.zh-CN.md)。
+
 当前测试流程：**10 个独立页面上的 Dobby hook、三通道 CRC、4 线程压力测试、模块/覆盖前后耗时对比**。测试直接在 **UROV CRC Lab** 中运行，结果通过内存、Binder 和 logcat 显示。构建仍使用 build.ps1；复测不需要 PowerShell 脚本，不生成报告、命令、上下文地址或密钥文件。1.2.5 的资源/并发优化与 Pixel 6 / 6.1 实机范围见 [审计](compatibility-audit-1.2.5.zh-CN.md)，机制详解见 [当前技术博客](implementation-1.2.5.zh-CN.md)。集成测试需要完整构建且 `loader=on`（默认）。历史单页结果见 [2026-11-12 记录](RESULTS-2026-11-12.md)，不代表当前十页测试。本文命令和代码路径均以仓库根目录为基准。
 
 1.2.3 的集成回归使用默认 `writes=rx`。Dobby 在注册前完成代码修改，注销后再撤销 hook，符合该契约。若先运行过写入专项，必须在 inactive 时用 `kpm ctl0 urov-z writes=rx` 恢复默认。当前实现和最终验证见 [1.2.3 审计](compatibility-audit-1.2.3.zh-CN.md)。
@@ -8,22 +10,22 @@
 
 | 层次 | 源码 | 行为 |
 |---|---|---|
-| KPM 入口 | module/urov_z.c | 先初始化 UROV，再初始化内置 KCLF 1.5.7；status/selftest 查询覆盖状态，kclf, 前缀转发加载器控制 |
+| KPM 入口 | module/urov_z.c | 先初始化 UROV，再初始化内置 KCLF 1.6.5；status/selftest 查询覆盖状态，kclf, 前缀转发加载器控制 |
 | 认证 API | api/src/urov.c、api/include/urov/auth.h | 16 字节模块密钥派生私有 prctl option 和 SipHash MAC；校验 ABI、结构大小、操作码、请求地址和 MAC |
 | 会话注册 | module/backend.c | 全局一个活动 owner mm；验证完整、可读可执行、当前不可写的普通文件页；排序并拒绝重复描述符，保存原始/替代影像及映射身份 |
 | 取指与数据读取 | ap_arm_pages、uz_abort_before | 清除叶子 PTE_USER/AP[1] 并刷新 TLB；取指执行真实代码，支持的 EL0 数据读取产生权限异常 |
 | 指令模拟 | decode.c、emulate.c、uz_emulate_load | 解码 A64 load、按影像拼接数据，更新 GPR/FPSIMD、writeback 和 PC；不支持的指令不是成功 |
 | 内核辅助读取 | uz_kread_after、GUP/PIN/process-vm 回调 | 替换相关读取缓冲区/页面，使 process_vm_readv、proc-mem 也取得注册影像 |
 | 并发生命周期 | readers.h、release_session、copy_mm/映射回调 | 双 epoch 读者计数保护影像更新和回收；跟踪 fork、映射变化；注销恢复页权限并排空读者 |
-| SO 加载 | module/kclf/ | 4 个请求槽，核对 task/mm；task_work 准备映射、重定向 EL0；manual 做 ELF 映射/重定位，linker 调用 bionic loader |
+| SO 加载 | module/kclf/ | 4 个请求槽，核对 task/mm；优先由准备 worker 借用目标 mm 和凭据，再用 task_work 重定向 EL0；manual 支持共享文件包络、PT_TLS/TLSDESC、依赖闭包和重定位，linker 调用 bionic loader |
 
 UROV 不修改函数指令。Dobby 修改真实入口，payload 在 hook **之前**保存十个原页，之后一次 REGISTER 十个描述符。CRC 数据读取取得原影像，函数执行仍进入 hook。UROV 在 REGISTER 时另存的真实快照已经包含 patch，用于真实页语义与指令读取。
 
 host 在启动协作线程前，将测试上下文地址发布到进程内环境项 UROV_LAB_CONTEXT_V2；之后保持不变。payload/probe 经共享 libc 的 getenv 取得地址，并核对 magic 和 PID。该项不包含密钥，不写文件，也不新增 libuzhost.so 的 DT_NEEDED 依赖，因此 linker 的 default namespace 无需解析 App classloader namespace 中的宿主库。
 
-KCLF 内部通过 kclf_urds → urov_z_read_current_real → uz_access_vm 取得真实字节，以免加载器解析到覆盖影像；这只用于同 KPM 的内部同步访问。新注入的 probe 仍遵守 all-callers，不享有读取豁免。manual 匿名 SO 自身不满足 RX 文件页注册条件，本测试覆盖的是 Android loader 加载的 libuzhost.so。
+KCLF 1.6.5 内部通过 kclf_urds → urov_z_read_current_real → uz_access_vm 取得真实字节，以免加载器解析到覆盖影像；这只用于同 KPM 的内部同步访问。新注入的 probe 仍遵守 all-callers，不享有读取豁免。manual 对 `/data/local/tmp/` 源文件使用 shmem 共享映射包络，并可回退私有布局；其他源文件采用文件私有映射。TLS runtime 和跳板同样使用文件后备。该测试始终注册 Android loader 加载的 libuzhost.so，不据此认证任意 manual 镜像都满足 UROV 注册条件。
 
-默认主影像预算 8 MiB，每个注册页占七页；4 KiB 设备对应 292 页上限。默认关闭可选 native step。可支持的指令、文件 VMA、BTF/内核布局、4K/16K 页配置仍是明确边界；十页测试不会证明任意程序的透明性。
+默认 `max_kb=8192` 的页数准入仍按七页/目标计算，4 KiB 设备对应 292 页上限；RX 实际主缓冲为三页/目标，另有默认 64 MiB 覆盖缓冲预算。默认关闭可选 native step。可支持的指令、文件 VMA、BTF/内核布局、4K/16K 页配置仍是明确边界；十页测试不会证明任意程序的透明性。
 
 ## 十个 hook 如何保证分属不同页
 

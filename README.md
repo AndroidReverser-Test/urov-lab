@@ -4,11 +4,13 @@
 
 Android ARM64 用户态代码页读取覆盖实验模块，基于 UROV-Y 2.28.0，固定使用 **PAGE_AP / all-callers**。取指执行物理代码页，支持的数据读取路径由注册的影像替代；无需配置读取指令地址或调用者白名单。当前完整原理、实现流程与限制见 [1.2.5 技术博客](docs/implementation-1.2.5.zh-CN.md)，全部资料见 [文档索引](docs/README.md)。
 
-当前版本为 **1.2.5：并发、内存与兼容诊断优化**。在 [1.2.4](docs/compatibility-audit-1.2.4.zh-CN.md) 的原生 PTL/GUP 适配上，增加每页影像锁、RX 三页缓冲、覆盖缓冲预算、可调 fork 预留、缺页映射身份复核，以及可选 KCLF。Pixel 6 / Android 16 / Linux 6.1.134 的实机验证与限制见 [1.2.5 审计](docs/compatibility-audit-1.2.5.zh-CN.md)。`Dobby/` 保持原样，集成流程见 [INTEGRATION.md](docs/INTEGRATION.md)。
+当前 UROV 版本为 **1.2.5：并发、内存与兼容诊断优化**。在 [1.2.4](docs/compatibility-audit-1.2.4.zh-CN.md) 的原生 PTL/GUP 适配上，增加每页影像锁、RX 三页缓冲、覆盖缓冲预算、可调 fork 预留、缺页映射身份复核，以及可选 KCLF。Pixel 6 / Android 16 / Linux 6.1.134 的实机验证与限制见 [1.2.5 审计](docs/compatibility-audit-1.2.5.zh-CN.md)。`Dobby/` 保持原样，集成流程见 [INTEGRATION.md](docs/INTEGRATION.md)。
 
-`app/` 保留原有 73 项回归，`api/` 保留独立用户态库；`tests/` 新增块扫描、长 LL/SC、代码修改和页数扩展测试。当前 KPM、两款测试 APK 与校验文件见 [Release v1.2.5](https://github.com/AndroidReverser-Test/urov-lab/releases/tag/v1.2.5) 和 [版本说明](docs/RELEASE-1.2.5.md)。编译产物存放在忽略目录 `out/`，通过 Releases 分发；签名私钥、设备凭据与设备专用 BTF 不发布。历史设计、审计、性能数据和发布说明集中在 [docs/](docs/README.md)，均按适用版本阅读。
+**2026-11-29 源码更新：内置 KCLF 已从 1.5.7 同步至 1.6.5。** 模块版本与用户态 ABI 保持 1.2.5/v1，新增加载器能力、集成差异和本次验证见 [迁移记录](docs/KCLF-1.6.5-MIGRATION.zh-CN.md)。本次产物见 [Release v1.2.5-kclf1.6.5](https://github.com/AndroidReverser-Test/urov-lab/releases/tag/v1.2.5-kclf1.6.5)；历史 Release v1.2.5 附件保持旧加载器。
 
-发布附件中，`urov-z.kpm` 为普通完整构建；`urov-z-diagnostics.kpm` 为启用性能诊断计数的完整构建，对应本次真机复测版本。两者的模块名均为 `urov-z`，按需要选择其中一个加载；两款测试 APK 的版本均为 1.2.5。具体验证范围以发布说明为准。
+`app/` 保留原有 73 项回归，`api/` 保留独立用户态库；`tests/` 新增块扫描、长 LL/SC、代码修改和页数扩展测试。当前 KPM、两款测试 APK 与校验文件见 [Release v1.2.5-kclf1.6.5](https://github.com/AndroidReverser-Test/urov-lab/releases/tag/v1.2.5-kclf1.6.5) 和 [本次版本说明](docs/RELEASE-1.2.5-kclf1.6.5.md)。编译产物存放在忽略目录 `out/`，通过 Releases 分发；签名私钥、设备凭据与设备专用 BTF 不发布。历史设计、审计、性能数据和发布说明集中在 [docs/](docs/README.md)，均按适用版本阅读。
+
+发布附件中，`urov-z.kpm` 为本次实机验证的普通完整构建；`urov-z-diagnostics.kpm` 为启用性能诊断计数的完整构建，`urov-z-overlay-only.kpm` 为不含加载器的构建，后两者本次完成构建验证。三者的模块名均为 `urov-z`，按需要选择其中一个加载；两款测试 APK 的版本均为 1.2.5。具体验证范围以本次发布说明为准。
 
 用户态 C/C++ 接口见 [api/README.md](api/README.md)：查询、注册、更新、状态和注销均已封装；无需应用自己实现 syscall 参数和 MAC。构建静态库/动态库：`.\api\build.ps1 -Ndk <NDK目录>`。
 
@@ -85,7 +87,7 @@ KPM 管理层也可使用以下查询，与后文的模块内部控制命令区�
 命令语法如下，方括号表示可选项，不要原样输入：
 
 ```text
-kclf,inject,<tid>,<设备端SO绝对路径>[,manual|linker][,wake|resume][,force][,unload][,keepelf]
+kclf,inject,<tid>,<设备端SO绝对路径>[,manual|linker][,wake|resume][,force][,unload][,keepelf][,borrowstack]
 ```
 
 下面给出查找进程、查看线程和提交注入的完整命令。示例包名、PID、TID、SO 路径均需替换为实际值；`manual` 和 `linker` 两条注入命令是两种选择，不要为一次注入连续执行两条。
@@ -112,7 +114,7 @@ adb shell /data/local/tmp/kpatch $KP_KEY kpm ctl0 urov-z kclf,status
 
 - 路径是设备端的绝对路径，不是电脑上的 `E:\...`。SO 必须已存在，为支持的 64 位小端 AArch64 ELF 共享库（ET_DYN）。路径最多 255 字节，不能包含逗号、空格或其他空白分隔符；外层引号不能转义模块内部的这些分隔符。
 - 文件由目标进程的凭据访问，必须满足目录访问、读取和 SELinux 条件。控制端 root 不会让普通 App 自动获得 `/data/local/tmp` 的访问权限。
-- `manual` 使用匿名镜像，依赖须已加载且保持有效；不支持 ELF PT_TLS，也不提供完整 JNI/C++ loader 集成。它可使用目标能读取的路径，例如 App 自有文件目录，仍受设备映射策略限制。
+- `manual` 的依赖须已加载且保持有效；支持载荷自身的 ELF PT_TLS/TLSDESC 与 emutls，但不提供完整 JNI/C++ loader 集成。可读的 `/data/local/tmp/` 源文件自动暂存到 shmem 后备文件，优先共享段映射，失败时默认允许回退私有布局；其他源文件采用文件私有映射。目标文件访问与映射策略仍须满足。
 - `linker` 还受目标 linker namespace 和文件可执行映射限制。测试将 SO 打包进 APK，安装到真实的 native library 目录，但不由 App 主动加载。优先使用 App 的 `ApplicationInfo.nativeLibraryDir`；`dumpsys package` 的 `legacyNativeLibraryDir` 可能只到 `/lib`，ARM64 库实际在其 `/arm64` 子目录，必须核对真实文件路径。
 
 **如何判断成功：** `queued id=...` 只表示请求入队。继续查看 `kclf,status`，直到对应请求 `state=done`、`handle` 非零，且不再出现 `pending=` 或临时 `map=`；检查 `err=` 和清理结果。manual 显示 `via=manual`、`image=...`、`refs=...`，linker 显示实际 loader 入口，例如 `via=__loader_dlopen`。`resident=...` 是保留的 manual 镜像，不是待清理的临时 `map=`。还应通过 SO 自身的日志、构造函数标记或功能效果确认执行成功。`state=failed/cancelled` 不是成功；保存状态后再 `reap`，不要盲目重复注入。
@@ -136,7 +138,8 @@ adb shell /data/local/tmp/kpatch $KP_KEY kpm ctl0 urov-z kclf,status
 | `wake` | 使用支持的 task_work 通知唤醒可中断睡眠；与 `resume` 互斥。不保证任意阻塞线程立即运行，不支持时返回 `EOPNOTSUPP` |
 | `force` | 只跳过安全点启发式，不消除锁、x16 恢复、namespace、权限或 ABI 限制；正常测试不需要使用 |
 | `unload` | 本次加载后释放相应引用。新 manual 镜像在构造后执行析构并解除映射；linker 调用 dlclose，是否实际解除映射取决于引用计数等规则。省略时保持驻留 |
-| `keepelf` | 仅 manual 可用，保留内存 ELF/program headers；不把匿名映射变为文件映射，不能与 `linker` 一起使用 |
+| `keepelf` | 仅 manual 可用，保留内存及暂存文件中的 ELF/program headers；不能与 `linker` 一起使用 |
+| `borrowstack` | 显式尝试借用目标栈；默认使用独立临时栈，借栈条件不足时也使用独立栈 |
 
 有持续 hook、线程、定时器或回调的 SO 不应使用 `unload`，框架不会替 payload 停止这些使用者。重复注入同一路径不保证再次运行构造函数；重复 `inject,...,unload` 也不能代替释放先前保留的引用。涉及 Dobby 与读取覆盖时，先读 [API 中的 Dobby 限制](api/README.md#与-dobby-hook-联合使用的限制)，按“保存原页 → hook → REGISTER”以及“DEACTIVATE → 撤销 hook → 释放 SO”的顺序处理。
 
@@ -155,7 +158,7 @@ adb shell /data/local/tmp/kpatch $KP_KEY kpm ctl0 urov-z kclf,status
 | `kclf,status` | 列出请求槽、请求 ID、目标线程、阶段、结果和清理状态；同时推动运行中请求的完成轮询 |
 | `kclf,images[,cursor]` | 分页列出 manual 驻留镜像；有 `next=N` 时继续 `kclf,images,N`。不枚举 linker 驻留 SO |
 | `kclf,release,<tid>,<image-id>[,wake\|resume][,force]` | 对指定目标 mm 中的 manual 镜像释放一个引用；最后一个引用释放时执行析构/解除映射。仍是异步请求，需查询 status |
-| `kclf,cancel,<slot>` | 取消仍处于 armed、尚未开始准备的请求；使用 `#0` 等显示的槽号 0–3，不是请求 ID 或镜像 ID。已开始执行时返回 EBUSY |
+| `kclf,cancel,<slot>` | 尝试取消 armed 或尚未重定向的 ready 请求；必须先取得 worker/task_work 所有权，否则返回 EBUSY。成功后仍须轮询清理。使用显示的槽号 0–3，不是请求 ID 或镜像 ID |
 | `kclf,reap` | 回收可清理的完成/失败/取消请求槽及死亡目标记录；不卸载仍在存活进程中使用的 SO，也不注销 UROV 覆盖 |
 | `kclf,quiesce` | 停止接受新 inject，尝试取消尚未开始的加载并检查排空情况；release 仍允许。返回 idle 或 busy，busy 时需继续清理 |
 
@@ -175,7 +178,7 @@ adb shell /data/local/tmp/kpatch $KP_KEY kpm ctl0 urov-z kclf,reap
 adb shell /data/local/tmp/kpatch $KP_KEY kpm ctl0 urov-z kclf,images
 ```
 
-`TARGET_TID` 必须仍属于该镜像所在的目标地址空间；`refs` 大于一时一次 release 只减一。`nodelete=emutls/elf` 镜像在目标 mm 存活时不能 release，应先使目标进程退出再 reap。linker 驻留 SO 不支持此 release 命令，须由目标按其引用生命周期调用 dlclose，或随进程退出释放；`no manual images` 不表示 linker SO 已卸载。
+`TARGET_TID` 必须仍属于该镜像所在的目标地址空间；`refs` 大于一时一次 release 只减一。`nodelete=tls/emutls/elf` 镜像在目标 mm 存活时不能 release，应先使目标进程退出再 reap。linker 驻留 SO 不支持此 release 命令，须由目标按其引用生命周期调用 dlclose，或随进程退出释放；`no manual images` 不表示 linker SO 已卸载。
 
 取消尚未开始的请求，以及可选地停止接受后续注入：
 
@@ -210,7 +213,7 @@ adb shell /data/local/tmp/kpatch $KP_KEY kpm ctl0 urov-z kclf,quiesce
 
 ### 复测流程（无需 PowerShell 脚本）
 
-1. 从 [Release v1.2.5](https://github.com/AndroidReverser-Test/urov-lab/releases/tag/v1.2.5) 下载 `urov-z.kpm`、`urov-injection-test.apk` 和 `urov-z-test.apk`。在下载目录执行：
+1. 从 [Release v1.2.5-kclf1.6.5](https://github.com/AndroidReverser-Test/urov-lab/releases/tag/v1.2.5-kclf1.6.5) 下载 `urov-z.kpm`、`urov-injection-test.apk` 和 `urov-z-test.apk`。在下载目录执行：
 
    ~~~text
    adb push urov-z.kpm /data/local/tmp/urov-z.kpm
@@ -272,9 +275,9 @@ adb push out/kernel.uzbtf /data/local/tmp/kernel.uzbtf
 
 UROV-Z is an Android ARM64 code-page read-overlay experiment derived from UROV-Y 2.28.0. It uses **PAGE_AP / all-callers only**: original instructions execute while supported data reads receive a registered image. No reader-site addresses or caller allowlist are required. The [1.2.5 implementation guide](docs/implementation-1.2.5.zh-CN.md) covers the current implementation, ABI, compatibility conditions and limitations; the [documentation index](docs/README.md) separates current guidance from historical records.
 
-The current version is **1.2.5**. It adds per-page image locks, three-buffer RX descriptors, an overlay buffer budget, configurable fork reservations, fault mapping revalidation, compatibility/health diagnostics and optional KCLF. Pixel 6 / Android 16 / Linux 6.1.134 runtime results and remaining limits are in the [current audit](docs/compatibility-audit-1.2.5.zh-CN.md). Public ABI v1, KCLF 1.5.7 and the original 73-check App remain. `Dobby/` is unchanged. Download the KPM, both test APKs and checksums from [Release v1.2.5](https://github.com/AndroidReverser-Test/urov-lab/releases/tag/v1.2.5); see its [release notes](docs/RELEASE-1.2.5.md) for validation scope.
+The UROV version remains **1.2.5**. The 2026-11-29 source update embeds KCLF **1.6.5**; [migration details and current validation](docs/KCLF-1.6.5-MIGRATION.zh-CN.md) apply to the new release. Historical v1.2.5 release downloads still contain KCLF 1.5.7. UROV 1.2.5 provides per-page image locks, three-buffer RX descriptors, an overlay buffer budget, configurable fork reservations, fault mapping revalidation, compatibility/health diagnostics and optional KCLF. Public ABI v1 and the original 73-check App remain. Download the KPM variants, both test APKs and checksums from [Release v1.2.5-kclf1.6.5](https://github.com/AndroidReverser-Test/urov-lab/releases/tag/v1.2.5-kclf1.6.5); see its [release notes](docs/RELEASE-1.2.5-kclf1.6.5.md) for validation scope.
 
-`urov-z.kpm` is the normal full build; `urov-z-diagnostics.kpm` enables performance counters and is the full build used for this device retest. Both register the module name `urov-z`, so load one variant. Both test APKs are version 1.2.5.
+`urov-z.kpm` is the normal full build tested on this device. `urov-z-diagnostics.kpm` enables performance counters and `urov-z-overlay-only.kpm` omits the loader; these two variants were build-validated in this update. All register the module name `urov-z`, so load one variant. Both test APKs are version 1.2.5.
 
 ### Build
 
@@ -304,13 +307,13 @@ adb shell /data/local/tmp/kpatch $KP_KEY kpm ctl0 urov-z "kclf,inject,$TARGET_TI
 adb shell /data/local/tmp/kpatch $KP_KEY kpm ctl0 urov-z kclf,status
 ```
 
-The SO must already exist at an absolute device path, at most 255 bytes with no commas or whitespace, and be a supported ELF64 little-endian AArch64 shared object. Target credentials and SELinux apply; controller root does not make `/data/local/tmp` universally accessible to ordinary Apps. Linker additionally enforces its namespace and executable-file mapping rules. Use the actual `ApplicationInfo.nativeLibraryDir`; a dumpsys `legacyNativeLibraryDir` may refer to the parent `/lib` rather than `/lib/arm64`. Manual uses anonymous mappings and requires dependencies to be loaded and remain available; it does not provide ELF PT_TLS or complete JNI/C++ loader integration.
+The SO must already exist at an absolute device path, at most 255 bytes with no commas or whitespace, and be a supported ELF64 little-endian AArch64 shared object. Target credentials and SELinux apply; controller root does not make `/data/local/tmp` universally accessible to ordinary Apps. Linker additionally enforces its namespace and executable-file mapping rules. Use the actual `ApplicationInfo.nativeLibraryDir`; a dumpsys `legacyNativeLibraryDir` may refer to the parent `/lib` rather than `/lib/arm64`. Manual stages readable `/data/local/tmp` files into a randomized memfd shared mapping envelope and falls back to private memfd mappings only when the shared layout is unavailable. Other source paths use private file-backed mappings. Dependencies must already be loaded and stay resident. Payload-local ELF PT_TLS/TLSDESC and emutls are supported; full JNI/C++ loader integration is not provided.
 
 `queued` means accepted, not completed. Poll `kclf,status` until the corresponding request has `state=done`, a nonzero handle, no `pending=` or transient `map=`, and no unresolved error. Manual `resident=` describes the retained image, not a pending transient mapping. Independently verify a constructor marker or the intended payload behavior before reaping the request. Failed/cancelled requests are not successful loads.
 
 Armed means queued; preparing/ready/running are intermediate states. Done can still have cleanup pending. `no requests` only describes an empty request table and proves neither load success nor payload removal. Preserve `stage=`, `err=` and remaining mappings before reap: open `rc=-2` indicates a missing path, slot/task EBUSY calls for waiting and eligible reaping, and `module quiescing` requires the documented restart procedure. For permission, namespace, ABI or unsupported-feature errors, use probe and the specific loader diagnostic; force does not bypass those requirements.
 
-Injection options are `manual|linker` (default manual), `wake|resume` (default resume), `force`, `unload`, and `keepelf`. Resume waits for natural return to userspace; wake requests a supported interruptible task-work wakeup. Force only skips the safe-point heuristic. Keepelf preserves manual ELF headers and cannot be combined with linker. Unload releases this load's reference after initialization; it does not stop threads, callbacks or hooks, and must not be used for a persistent hook payload. Repeating inject with unload does not release an earlier retained reference.
+Injection options are `manual|linker` (default manual), `wake|resume` (default resume), `force`, `unload`, `keepelf`, and `borrowstack`. Execution uses a dedicated transient stack by default; borrowstack explicitly attempts to use a suitable target stack. Resume waits for natural return to userspace; wake requests a supported interruptible task-work wakeup. Force only skips the safe-point heuristic. Keepelf preserves manual ELF headers and cannot be combined with linker. Unload releases this load's reference after initialization; it does not stop threads, callbacks or hooks, and must not be used for a persistent hook payload. Repeating inject with unload does not release an earlier retained reference.
 
 ### Control command reference
 
@@ -326,11 +329,11 @@ Pass each string as the last argument to `adb shell /data/local/tmp/kpatch $KP_K
 | `kclf,status` | Request table, results and cleanup state; also schedules completion polling |
 | `kclf,images[,cursor]` | Manual images only; follow `next=N` with `kclf,images,N` |
 | `kclf,release,<tid>,<image-id>[,wake\|resume][,force]` | Asynchronously release one manual reference in the target mm; poll status for completion |
-| `kclf,cancel,<slot>` | Cancel an armed request before preparation starts; slot is the displayed `#N`, 0–3 |
+| `kclf,cancel,<slot>` | Try to cancel armed/ready work after acquiring exclusive ownership; running worker/callbacks return EBUSY. Poll until drained; slot is displayed `#N`, 0–3 |
 | `kclf,reap` | Reclaim eligible completed slots and dead-target records; does not unload live payloads or deactivate overlays |
 | `kclf,quiesce` | Disable new injections, attempt queued-load cancellation and check drain state; release remains available |
 
-All numeric command arguments are decimal. Request `#slot`, request `id=`, manual `image=`, and loader `handle` are distinct. Release uses the `image=` ID and a live TID from that image's address space, not its handle or request ID. Each release decrements one reference; the last releases the image. Images marked `nodelete=emutls/elf` require target-process exit followed by reap. Linker images are not listed by images and cannot be released through this manual command; their lifetime requires target-side dlclose with correct reference ownership, or process exit.
+All numeric command arguments are decimal. Request `#slot`, request `id=`, manual `image=`, and loader `handle` are distinct. Release uses the `image=` ID and a live TID from that image's address space, not its handle or request ID. Each release decrements one reference; the last releases the image. Images marked `nodelete=tls/emutls/elf` require target-process exit followed by reap. Linker images are not listed by images and cannot be released through this manual command; their lifetime requires target-side dlclose with correct reference ownership, or process exit.
 
 Quiesce has no resume command. The `resume` notification option does not re-enable injections, and quiesce disables new injections even when it returns busy. On the current host, use a controlled reboot and reload to reopen the loader. Neither idle nor `no manual images` proves that linker SOs are gone or that KP trampolines can be hot-unloaded safely.
 

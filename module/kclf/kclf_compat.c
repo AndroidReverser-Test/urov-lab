@@ -15,8 +15,13 @@ int kclf_btf_ok;
 int kclf_vma_start_off = -1;
 int kclf_vma_end_off = -1;
 int kclf_mmap_lock_off = -1;
+int kclf_vma_file_off = -1;
+int kclf_vma_pgoff_off = -1;
+int kclf_vma_flags_off = -1;
+int kclf_file_path_off = -1;
 int kclf_vma_direct;
 int kclf_wake_supported;
+int kclf_tmp_backing;
 u64 kclf_trace_mask, kclf_vector_mask;
 const char *kclf_wake_abi = "version";
 const char *kclf_btf_source = "none";
@@ -48,6 +53,9 @@ struct mm_struct *kclf_task_mm(struct task_struct *task)
     struct mm_struct *mm;
 
     if (!task) return 0;
+    /* get_task_mm() deliberately hides a PF_KTHREAD's borrowed mm. The worker
+     * already holds this reference; no BTF layout is needed to return it. */
+    if (task == current && kclf_io_worker == current && kclf_io_mm) return kclf_io_mm;
     if (kclf_mm_off > 0)
         return __atomic_load_n((struct mm_struct **)((char *)task + kclf_mm_off), __ATOMIC_ACQUIRE);
     /* Older KP hosts do not discover task_struct.mm without BTF. Use the
@@ -91,7 +99,7 @@ int kclf_compat_init(void)
     unsigned long end = kclf_lookup("__stop_BTF");
     struct kclf_btf b;
     struct mm_struct *mm;
-    int valid, cancel_abi = 0;
+    int valid, cancel_abi = 0, file_abi = 0;
 
 #ifdef KCLF_TEST_NO_BTF
     start = end = 0; /* exercise accessor/procfs/wrapper fallback on a BTF kernel */
@@ -129,6 +137,11 @@ int kclf_compat_init(void)
         kclf_vma_end_off = kclf_profile.vma_end;
         kclf_mmap_lock_off = kclf_profile.mmap_lock;
         kclf_regs_size = kclf_profile.regs_size;
+        file_abi = kclf_profile.file_abi;
+        kclf_vma_file_off = kclf_profile.vma_file;
+        kclf_vma_pgoff_off = kclf_profile.vma_pgoff;
+        kclf_vma_flags_off = kclf_profile.vma_flags;
+        kclf_file_path_off = kclf_profile.file_path;
         kclf_btf_ok = 1;
     }
     if (!kclf_ks.task_work_cancel_match && !kclf_ks.task_work_cancel_func) {
@@ -157,9 +170,15 @@ int kclf_compat_init(void)
     /* With no verified VMA/lock layout, procfs provides a kernel-locked VMA
      * iterator. No mmap_sem offsets or rb-tree/maple-tree internals are guessed. */
     kclf_vma_direct = kclf_btf_ok && kclf_vma_start_off >= 0 && kclf_vma_end_off >= 0 &&
-                      kclf_vma_start_off != kclf_vma_end_off && kclf_ks.find_vma &&
+                      kclf_vma_start_off != kclf_vma_end_off &&
+                      (kclf_ks.find_vma || kclf_ks.find_vma_prev) &&
                       ((kclf_mmap_lock_off >= 0 && kclf_ks.down_read && kclf_ks.up_read) ||
                        (kclf_mmap_lock_off < 0 && kclf_ks.mmap_read_lock && kclf_ks.mmap_read_unlock));
+    /* These exported prototypes are stable in the inspected 5.x..6.16 family.
+     * Newer kernels need both BTF prototypes; a vendor ABI mismatch always
+     * disables this optional path without breaking ordinary file loading. */
+    kclf_tmp_backing = kclf_ks.shmem_file_setup && kclf_ks.kernel_write &&
+                       (file_abi == 1 || (!file_abi && kver < VERSION(6, 17, 0)));
     logki("kclf: kernel=%x btf=%s mm=%d mmap_lock=%d regs=%d vma=%s\n", kver, kclf_btf_source, kclf_mm_off,
           kclf_mmap_lock_off, kclf_regs_size, kclf_vma_direct ? "locked" : "proc_maps");
     return 0;

@@ -151,7 +151,11 @@ static long module_control(const char *args, char __user *out, int len)
         (unsigned long long)st.hits, (unsigned long long)st.replays,
         (unsigned long long)st.failures, (unsigned long long)st.llsc,
         st.degraded, st.hooks, st.core_checks, st.abi, st.fpsimd, st.page_shift, st.caps,
-        st.loader_enabled ? "kclf-1.5.7" : "off");
+#if UROV_Z_WITH_KCLF
+        st.loader_enabled ? urov_kclf_label() : "off");
+#else
+        "off");
+#endif
 copy:
     if (n < 0 || n >= (int)sizeof(message)) return -EOVERFLOW;
     if (len <= n) return -ENOSPC;

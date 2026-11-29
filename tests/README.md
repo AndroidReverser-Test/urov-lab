@@ -21,7 +21,7 @@ adb shell /data/local/tmp/kpatch $KP_KEY kpm ctl0 urov-z writes=rx
 
 `insn-scan-test` 不需要模块：运行 4152 项核心自检和块扫描的 4K/16K 边界、回退、重置测试。
 
-`window-hint-test` 不需要模块：验证 128 个 HINT 编码与 64 个屏障选项不会错误接受 PAC/AUT、等待或有序操作，并检查 FMOV S/H 的高位清零。`kclf-profile-test` 运行 46 项布局/task_work ABI 正反例；不依赖 live BTF 或 root。三个纯测试也可在主机 C 编译器下运行，建议对模型测试开启 undefined-behavior sanitizer。
+`window-hint-test` 不需要模块：验证 128 个 HINT 编码与 64 个屏障选项不会错误接受 PAC/AUT、等待或有序操作，并检查 FMOV S/H 的高位清零。`kclf-profile-test` 运行 68 项布局/task_work/file API ABI 正反例；不依赖 live BTF 或 root。三个纯测试也可在主机 C 编译器下运行，建议对模型测试开启 undefined-behavior sanitizer。
 
 `perf-device` 需要已加载固定项目测试密钥的 urov-z、无其他活动会话，并显式使用 `writes=experimental`。LSE 子用例通过 `HWCAP_ATOMICS` 检测，不支持的 CPU 输出 `SKIP LSE`；`taskset 40` 表示 CPU 6，应按设备调整。覆盖页数、长 LL/SC、CLREX、间接分支、代码写入、子快照、LSE 和 DC ZVA。后者按 DCZID_EL0 判断大小，验证块内非对齐地址及两侧不受影响的影像；禁用或超出测试支持的 8–64 字节范围会明确跳过。所有 Android 工具均使用 16 KiB ELF segment alignment。
 
@@ -100,3 +100,14 @@ adb shell /data/local/tmp/kpatch $KP_KEY kpm ctl0 urov-z fork_copies=4
 `--budget` 期望 ENOMEM、inactive、原生值保持；管理员查询还应得到 used=0。`--nofork` 验证线程可读而独立 fork 被拒绝。`--hold` 保持三页会话五秒，供另一个 shell 读取 memory 并确认 active 配置修改失败。experimental 专项同时验证 3→7→3 缓冲布局切换。`memory.denied` 与 `health.retired_writes` 包含预期负例，不要求始终为零。
 
 本轮 TSan 在 WSL 初始化时因 unexpected memory mapping 退出 66，未执行测试；不要把该结果写为 race detector 通过。默认/Diagnostics/OverlayOnly 的构建和具体实机覆盖范围见审计；仅诊断完整构建在本轮设备实际加载，模块保持驻留。
+
+## KCLF 1.6.5 集成回归
+
+```bash
+# 默认使用同级 ../kclf 的 1.6.5 测试树；也可传入其绝对路径
+python3 tests/kclf_host.py
+# 仅验证 target/worker 真实读取桥接、TBI、短读与错误传播
+python3 tests/kclf_embedded_test.py
+```
+
+runner 在临时目录中组合实际内嵌源码和独立 KCLF 的 21 组主机测试，适配兼容 harness 的 profile 重置和 TIF 双位拒绝断言；不修改两边的源码。需要 Linux/WSL、GCC/G++ 与 ASan/UBSan。68 项 profile 回归继续由 `host_compat.sh` 和 `tests/build.ps1` 覆盖。当前设备结果见 [迁移记录](../docs/KCLF-1.6.5-MIGRATION.zh-CN.md)。

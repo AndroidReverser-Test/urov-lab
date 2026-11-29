@@ -2,6 +2,7 @@
 #define _GNU_SOURCE
 #include "shared.h"
 #include "control.h"
+#include "../module/kclf/kclf_version.h"
 #include <urov/urov.h>
 #include <android/log.h>
 #include <jni.h>
@@ -531,7 +532,7 @@ static int suite(const char *key, const char *libdir, const char *backend, unsig
         goto finish;
     }
     if (ctl(key, "status", state) || require(strstr(state, "state=inactive") != NULL &&
-        strstr(state, "loader=kclf-1.5.7") != NULL, "integrated module inactive")) goto finish;
+        strstr(state, "loader=" KCLF_NAME "-" KCLF_VER) != NULL, "integrated module inactive")) goto finish;
     report("MODULE %s", state);
     if (ctl(key, "kclf,reap", state) || ctl(key, "kclf,status", state) ||
         require(strstr(state, "no requests") != NULL, "no outstanding injection requests")) goto finish;

@@ -175,20 +175,24 @@ static inline const struct kclf_btf_type *kclf_btf_resolve(const struct kclf_btf
     return 0;
 }
 
-static inline const struct kclf_btf_type *kclf_btf_func_proto(const struct kclf_btf *b, const char *name)
+static inline const struct kclf_btf_type *kclf_btf_func(const struct kclf_btf *b, const char *name)
 {
     size_t off = 0, size;
     while (off < b->type_len) {
         const struct kclf_btf_type *t = (const void *)(b->types + off);
         size = kclf_btf_record(t, b->type_len - off);
         if (!size) return 0;
-        if (((t->info >> 24) & 31) == 12 && !strcmp(kclf_btf_name(b, t->name), name)) {
-            t = kclf_btf_resolve(b, t->size);
-            return t && ((t->info >> 24) & 31) == 13 ? t : 0;
-        }
+        if (((t->info >> 24) & 31) == 12 && !strcmp(kclf_btf_name(b, t->name), name)) return t;
         off += size;
     }
     return 0;
+}
+
+static inline const struct kclf_btf_type *kclf_btf_func_proto(const struct kclf_btf *b, const char *name)
+{
+    const struct kclf_btf_type *t = kclf_btf_func(b, name);
+    if (t) t = kclf_btf_resolve(b, t->size);
+    return t && ((t->info >> 24) & 31) == 13 ? t : 0;
 }
 
 static inline int kclf_btf_is_bool(const struct kclf_btf_type *t)
@@ -205,13 +209,58 @@ static inline int kclf_btf_points_to(const struct kclf_btf *b, const struct kclf
     return t && ((t->info >> 24) & 31) == 4 && !strcmp(kclf_btf_name(b, t->name), name);
 }
 
+/* Optional tmpfs APIs. 1: both verified, 0: missing prototypes (use the known
+ * version baseline), -1: a present prototype is incompatible. In particular,
+ * a struct-valued flags argument must never be called as unsigned long. */
+static inline int kclf_btf_file_abi(const struct kclf_btf *b)
+{
+    const char *names[2] = { "shmem_file_setup", "kernel_write" };
+    unsigned i, found = 0;
+    for (i = 0; i < 2; i++) {
+        const struct kclf_btf_type *p = kclf_btf_func_proto(b, names[i]), *t;
+        const uint32_t *args;
+        if (!p) {
+            if (kclf_btf_func(b, names[i])) return -1;
+            continue;
+        }
+        found++;
+        if ((p->info & 0xffff) != (i ? 4U : 3U)) return -1;
+        args = (const void *)(p + 1);
+        t = kclf_btf_resolve(b, p->size);
+        if (!i) {
+            if (!kclf_btf_points_to(b, t, "file")) return -1;
+        } else if (!t || ((t->info >> 24) & 31) != 1 || t->size != 8) return -1;
+        t = kclf_btf_resolve(b, args[1]);
+        if (i) {
+            if (!kclf_btf_points_to(b, t, "file")) return -1;
+        } else {
+            if (!t || ((t->info >> 24) & 31) != 2) return -1;
+            t = kclf_btf_resolve(b, t->size);
+            if (!t || ((t->info >> 24) & 31) != 1 || t->size != 1) return -1;
+        }
+        t = kclf_btf_resolve(b, args[3]);
+        if (i) {
+            if (!t || ((t->info >> 24) & 31) != 2) return -1;
+        } else if (!t || ((t->info >> 24) & 31) != 1 || t->size != 8) return -1;
+        t = kclf_btf_resolve(b, args[5]);
+        if (!t || ((t->info >> 24) & 31) != 1 || t->size != 8) return -1;
+        if (i) {
+            t = kclf_btf_resolve(b, args[7]);
+            if (!t || ((t->info >> 24) & 31) != 2) return -1;
+            t = kclf_btf_resolve(b, t->size);
+            if (!t || ((t->info >> 24) & 31) != 1 || t->size != 8) return -1;
+        }
+    }
+    return found == 2 ? 1 : 0;
+}
+
 /* task_work_cancel has two incompatible ABIs under the SAME symbol name.
  * 0: no prototype; -1: unknown prototype; 1: function -> pointer; 2: work -> bool. */
 static inline int kclf_btf_cancel_abi(const struct kclf_btf *b)
 {
     const struct kclf_btf_type *p = kclf_btf_func_proto(b, "task_work_cancel"), *ret, *arg;
     const uint32_t *params;
-    if (!p) return 0;
+    if (!p) return kclf_btf_func(b, "task_work_cancel") ? -1 : 0;
     if ((p->info & 0xffff) != 2) return -1;
     params = (const void *)(p + 1); /* name/type pairs */
     if (!kclf_btf_points_to(b, kclf_btf_resolve(b, params[1]), "task_struct")) return -1;
@@ -233,14 +282,13 @@ static inline int kclf_btf_signal_abi(const struct kclf_btf *b)
     const uint32_t *params, *values;
     unsigned int kind, i;
     int resume = -1, signal = -1;
-    if (!p) return -1;
+    if (!p) return kclf_btf_func(b, "task_work_add") ? -2 : -1;
     if ((p->info & 0xffff) != 3) return -2;
     params = (const void *)(p + 1);
     t = kclf_btf_resolve(b, p->size);
     if (!t || ((t->info >> 24) & 31) != 1 || t->size != 4 ||
         !kclf_btf_points_to(b, kclf_btf_resolve(b, params[1]), "task_struct") ||
-        !kclf_btf_points_to(b, kclf_btf_resolve(b, params[3]), "callback_head"))
-        return -2;
+        !kclf_btf_points_to(b, kclf_btf_resolve(b, params[3]), "callback_head")) return -2;
     t = kclf_btf_resolve(b, params[5]);
     if (kclf_btf_is_bool(t)) return 0;
     if (!t) return -2;

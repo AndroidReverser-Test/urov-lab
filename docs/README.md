@@ -15,6 +15,8 @@
 | [用户态 API](../api/README.md) | C/C++ 接口、返回值、注册/更新/注销及 Dobby 配合顺序 |
 | [测试入口](../tests/README.md) | 主机模型、兼容检查与设备专项的构建和复现 |
 | [内置 KCLF 说明](../module/kclf/README.md) | 加载器来源、集成方式和边界 |
+| [KCLF 1.6.5 迁移记录](KCLF-1.6.5-MIGRATION.zh-CN.md) | 2026-11-29 源码同步、UROV 适配、主机及设备验证；历史 Release 附件保持原版本 |
+| [KCLF 1.6.5 发布说明](RELEASE-1.2.5-kclf1.6.5.md) | 本次 Release 的 KPM、APK、构建配置、校验和验证范围 |
 
 源码入口：[模块控制](../module/urov_z.c)、[读取覆盖后端](../module/backend.c)、[指令解码](../module/decode.c)、[指令模拟](../module/emulate.c)、[公开 ABI](../api/include/urov/abi.h)、[用户态封装](../api/src/urov.c)、[测试 App](../app/)、[CRC 集成 App](../integration/)。
 
