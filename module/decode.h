@@ -15,45 +15,48 @@ struct uro_regs {
     uint64_t pstate;
 };
 
+enum uro_load_feature {
+    URO_LOAD_BASE,
+    URO_LOAD_RCPC,
+    URO_LOAD_RCPC2,
+    URO_LOAD_RCPC3,
+    URO_LOAD_LOR,
+};
+
 struct uro_load {
     uint64_t address;
-    unsigned size;
-    unsigned count;
-    unsigned rt;
-    unsigned rt2;
-    unsigned dest_bits;
-    int sign_extend;
-    int writeback;
-    unsigned rn;
     uint64_t wb;
-    /* Bytes touched by the whole instruction: size * count for every scalar
-     * and pair form, rpt * selem * datasize for a multiple-structure load. */
     uint64_t total;
+    /* Internal plan, not UAPI. Byte fields keep the hot descriptor small. */
+    uint8_t size, count, rt, rt2, dest_bits, sign_extend, writeback, rn;
     /* 1 for a SIMD&FP register load.  rt/rt2 then name V registers 0..31 and
      * there is no sign extension or W-register truncation; a scalar load
      * (size < 16) zeroes the remaining bytes of the destination V register.
      * Only the generic GPR emulator in emulate.c rejects this class; the
      * urov-z target-page backend commits it through the task's FPSIMD state. */
-    unsigned vector;
+    uint8_t vector;
     /* LD1/LD2/LD3/LD4 (multiple structures).  nregs is the repeat count
      * (1..4, only LD1 uses more than one), selem the number of interleaved
      * structures (1..4), esize the element width in bytes, elements the
      * number of elements per register and dst[] the concrete destination
-     * V registers in (repeat, structure) order.  A non-multi load leaves
-     * multi/nregs/selem/esize/elements/dst[] zero. */
-    unsigned multi;
-    unsigned nregs;
-    unsigned selem;
-    unsigned esize;
-    unsigned elements;
-    unsigned dst[4];
+     * V registers in (repeat, structure) order. Single-structure lane and
+     * replicate loads reuse these fields; ordinary loads leave them zero. */
+    uint8_t multi, nregs, selem, esize, elements;
+    uint8_t dst[4];
+    /* Single-structure loads: lane is byte offset + 1 (zero means no lane
+     * insertion); replicate broadcasts esize bytes to size bytes per V reg.
+     * These read count * esize bytes, NOT count * size. Lane loads preserve
+     * every other byte of the 128-bit register, including its high half. */
+    uint8_t lane, replicate;
     /* Load-exclusive forms read like any other load but additionally create a
      * reservation on `address`.  1 is LDXR/LDAXR (one element of `size`
      * bytes), 2 is LDXP/LDAXP (`count` is two and the reservation covers
      * size * 2 bytes).  The urov-z PAGE_AP backend needs this to reproduce the
      * reservation a trapped read would otherwise have left behind. */
-    unsigned excl;
-    unsigned acquire;
+    uint8_t excl, acquire;
+    /* Optional ISA requirement for ahead-of-PC/window emulation. A genuine
+     * data abort already proves the faulting instruction is implemented. */
+    uint8_t feature;
 };
 
 /* Decode only: no memory access or architectural register changes.
@@ -62,12 +65,19 @@ struct uro_load {
  * number of loaded destination registers (1..4 for the multiple-structure
  * forms, 1 or 2 otherwise).  rn==31 means SP; rt/rt2==31 means discard for
  * GPR loads, while a SIMD&FP load always names a real V register.
- * address/wb preserve top-byte tags.
- * Caller must validate mappings, tags, complete access range and fault identity.
- * Caller must perform sign extension then W-register truncation/zero extension
- * for GPR loads, and the FPSIMD state update for SIMD&FP loads.
+ * address/wb preserve top-byte tags; post-index writeback is modulo 2^64.
+ * Caller must validate mappings, tags, complete access range, CPU-dependent
+ * ordered-load alignment and fault identity (see load_address.h).
+ * load_exec.h provides the shared GPR/SIMD commit. The OS backend additionally
+ * implements acquire ordering, exclusive monitors and FPSIMD publication.
  */
 int uro_decode(uint32_t insn, const struct uro_regs *regs, struct uro_load *out);
+
+/* Same decoder, borrowing the native register array. No frame copy, aliasing
+ * cast, allocation, instruction cache, or state mutation. EL0 A64 semantics;
+ * the caller owns CPU-feature, mapping, endian and FPSIMD/SVE checks. */
+int uro_decode_load(uint32_t insn, const uint64_t x[31], uint64_t sp,
+                    uint64_t pc, struct uro_load *out);
 
 /* Store counterpart used by the PAGE_AP write handoff.  Every accepted
  * instruction writes one contiguous range, split into `count` equal-sized

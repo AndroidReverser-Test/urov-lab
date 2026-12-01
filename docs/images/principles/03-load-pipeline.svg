@@ -1,0 +1,59 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1440" height="934" viewBox="0 0 1440 934" role="img" aria-label="一条 LDR 如何在内核里完成">
+<title>一条 LDR 如何在内核里完成</title><desc>示例：LDR X2, [X0] —— 从 X0 指向的位置取 8 字节，写入 X2。</desc>
+<defs><marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#607c89"/></marker></defs>
+<style>text{font-family:"Microsoft YaHei","Noto Sans CJK SC",sans-serif} .mono{font-family:Consolas,"Microsoft YaHei",monospace}</style>
+<rect x="0" y="0" width="1440" height="934" rx="0" fill="#f5f7f6" stroke="none" stroke-width="2"/>
+<rect x="54" y="46" width="58" height="48" rx="12" fill="#087f8c" stroke="none" stroke-width="2"/>
+<text x="83" y="79" font-size="25" fill="white" font-weight="700" text-anchor="middle">03</text>
+<text x="132" y="81" font-size="34" fill="#17324b" font-weight="700" text-anchor="start">一条 LDR 如何在内核里完成</text>
+<text x="56" y="124" font-size="22" fill="#526676" font-weight="400" text-anchor="start">示例：LDR X2, [X0] —— 从 X0 指向的位置取 8 字节，写入 X2。</text>
+<rect x="56" y="157" width="1328" height="88" rx="18" fill="white" stroke="#cbd8dd" stroke-width="2"/>
+<rect x="76" y="176" width="48" height="48" rx="24" fill="#087f8c" stroke="none" stroke-width="2"/>
+<text x="100" y="209" font-size="25" fill="white" font-weight="700" text-anchor="middle">1</text>
+<text x="146" y="192" font-size="26" fill="#17324b" font-weight="700" text-anchor="start">确认异常归属</text>
+<text x="146" y="226" font-size="21" fill="#526676" font-weight="400" text-anchor="start">核对异常类型、地址空间、映射身份和陷阱状态</text>
+<rect x="1042" y="179" width="320" height="44" rx="10" fill="#edf3f3" stroke="none" stroke-width="2"/>
+<text x="1202" y="208" font-size="21" fill="#087f8c" font-weight="500" text-anchor="middle">uz_abort_before</text>
+<polyline points="100,245 100,268" fill="none" stroke="#607c89" stroke-width="3" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<rect x="56" y="268" width="1328" height="88" rx="18" fill="white" stroke="#cbd8dd" stroke-width="2"/>
+<rect x="76" y="287" width="48" height="48" rx="24" fill="#087f8c" stroke="none" stroke-width="2"/>
+<text x="100" y="320" font-size="25" fill="white" font-weight="700" text-anchor="middle">2</text>
+<text x="146" y="303" font-size="26" fill="#17324b" font-weight="700" text-anchor="start">取得真实操作码</text>
+<text x="146" y="337" font-size="21" fill="#526676" font-weight="400" text-anchor="start">受管指令页用 snapshot；普通指令页安全读取真实内存</text>
+<rect x="1042" y="290" width="320" height="44" rx="10" fill="#edf3f3" stroke="none" stroke-width="2"/>
+<text x="1202" y="319" font-size="21" fill="#087f8c" font-weight="500" text-anchor="middle">uz_fetch_insns</text>
+<polyline points="100,356 100,379" fill="none" stroke="#607c89" stroke-width="3" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<rect x="56" y="379" width="1328" height="88" rx="18" fill="white" stroke="#cbd8dd" stroke-width="2"/>
+<rect x="76" y="398" width="48" height="48" rx="24" fill="#087f8c" stroke="none" stroke-width="2"/>
+<text x="100" y="431" font-size="25" fill="white" font-weight="700" text-anchor="middle">3</text>
+<text x="146" y="414" font-size="26" fill="#17324b" font-weight="700" text-anchor="start">解码与校验范围</text>
+<text x="146" y="448" font-size="21" fill="#526676" font-weight="400" text-anchor="start">确定地址、宽度、目的寄存器、扩展规则及基址回写</text>
+<rect x="1042" y="401" width="320" height="44" rx="10" fill="#edf3f3" stroke="none" stroke-width="2"/>
+<text x="1202" y="430" font-size="21" fill="#087f8c" font-weight="500" text-anchor="middle">uro_decode_load</text>
+<polyline points="100,467 100,490" fill="none" stroke="#607c89" stroke-width="3" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<rect x="56" y="490" width="1328" height="88" rx="18" fill="white" stroke="#cbd8dd" stroke-width="2"/>
+<rect x="76" y="509" width="48" height="48" rx="24" fill="#087f8c" stroke="none" stroke-width="2"/>
+<text x="100" y="542" font-size="25" fill="white" font-weight="700" text-anchor="middle">4</text>
+<text x="146" y="525" font-size="26" fill="#17324b" font-weight="700" text-anchor="start">准备完整读取结果</text>
+<text x="146" y="559" font-size="21" fill="#526676" font-weight="400" text-anchor="start">受管段读取 image；跨页时逐段拼齐，暂不修改寄存器</text>
+<rect x="1042" y="512" width="320" height="44" rx="10" fill="#edf3f3" stroke="none" stroke-width="2"/>
+<text x="1202" y="541" font-size="21" fill="#087f8c" font-weight="500" text-anchor="middle">read_range / 页内快路</text>
+<polyline points="100,578 100,601" fill="none" stroke="#607c89" stroke-width="3" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<rect x="56" y="601" width="1328" height="88" rx="18" fill="white" stroke="#cbd8dd" stroke-width="2"/>
+<rect x="76" y="620" width="48" height="48" rx="24" fill="#087f8c" stroke="none" stroke-width="2"/>
+<text x="100" y="653" font-size="25" fill="white" font-weight="700" text-anchor="middle">5</text>
+<text x="146" y="636" font-size="26" fill="#17324b" font-weight="700" text-anchor="start">提交指令效果</text>
+<text x="146" y="670" font-size="21" fill="#526676" font-weight="400" text-anchor="start">填写寄存器，按需回写基址；成功后 PC 增加 4</text>
+<rect x="1042" y="623" width="320" height="44" rx="10" fill="#edf3f3" stroke="none" stroke-width="2"/>
+<text x="1202" y="652" font-size="21" fill="#087f8c" font-weight="500" text-anchor="middle">GPR / FPSIMD commit</text>
+<polyline points="100,689 100,712" fill="none" stroke="#607c89" stroke-width="3" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<rect x="56" y="712" width="1328" height="88" rx="18" fill="white" stroke="#cbd8dd" stroke-width="2"/>
+<rect x="76" y="731" width="48" height="48" rx="24" fill="#087f8c" stroke="none" stroke-width="2"/>
+<text x="100" y="764" font-size="25" fill="white" font-weight="700" text-anchor="middle">6</text>
+<text x="146" y="747" font-size="26" fill="#17324b" font-weight="700" text-anchor="start">继续执行用户程序</text>
+<text x="146" y="781" font-size="21" fill="#526676" font-weight="400" text-anchor="start">跳过原生异常处理，从下一条 A64 指令继续</text>
+<rect x="1042" y="734" width="320" height="44" rx="10" fill="#edf3f3" stroke="none" stroke-width="2"/>
+<text x="1202" y="763" font-size="21" fill="#087f8c" font-weight="500" text-anchor="middle">skip_origin = 1</text>
+<rect x="56" y="842" width="1328" height="64" rx="12" fill="#e8f0ef" stroke="none" stroke-width="2"/>
+<text x="80" y="883" font-size="23" fill="#087f8c" font-weight="600" text-anchor="start">结果先准备完整，再提交寄存器；锁竞争可重试，无法正确处理的受管读取进入失败分支。</text>
+</svg>

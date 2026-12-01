@@ -1,0 +1,41 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1440" height="900" viewBox="0 0 1440 900" role="img" aria-label="撤销覆盖：先拆陷阱，最后收走存储">
+<title>撤销覆盖：先拆陷阱，最后收走存储</title><desc>release_session 必须保留仍在执行的异常处理和内核读取所需的对象。</desc>
+<defs><marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#607c89"/></marker></defs>
+<style>text{font-family:"Microsoft YaHei","Noto Sans CJK SC",sans-serif} .mono{font-family:Consolas,"Microsoft YaHei",monospace}</style>
+<rect x="0" y="0" width="1440" height="900" rx="0" fill="#f5f7f6" stroke="none" stroke-width="2"/>
+<rect x="54" y="46" width="58" height="48" rx="12" fill="#087f8c" stroke="none" stroke-width="2"/>
+<text x="83" y="79" font-size="25" fill="white" font-weight="700" text-anchor="middle">06</text>
+<text x="132" y="81" font-size="34" fill="#17324b" font-weight="700" text-anchor="start">撤销覆盖：先拆陷阱，最后收走存储</text>
+<text x="56" y="124" font-size="22" fill="#526676" font-weight="400" text-anchor="start">release_session 必须保留仍在执行的异常处理和内核读取所需的对象。</text>
+<rect x="56" y="162" width="1328" height="96" rx="18" fill="white" stroke="#cbd8dd" stroke-width="2"/>
+<rect x="76" y="185" width="50" height="50" rx="25" fill="#087f8c" stroke="none" stroke-width="2"/>
+<text x="101" y="219" font-size="26" fill="white" font-weight="700" text-anchor="middle">1</text>
+<text x="151" y="201" font-size="27" fill="#17324b" font-weight="700" text-anchor="start">确认可以撤销</text>
+<text x="151" y="238" font-size="23" fill="#526676" font-weight="400" text-anchor="start">受管子地址空间仍存活或重放未静止时，保持会话。</text>
+<polyline points="101,258 101,281" fill="none" stroke="#607c89" stroke-width="3" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<rect x="56" y="281" width="1328" height="96" rx="18" fill="white" stroke="#cbd8dd" stroke-width="2"/>
+<rect x="76" y="304" width="50" height="50" rx="25" fill="#087f8c" stroke="none" stroke-width="2"/>
+<text x="101" y="338" font-size="26" fill="white" font-weight="700" text-anchor="middle">2</text>
+<text x="151" y="320" font-size="27" fill="#17324b" font-weight="700" text-anchor="start">暂停替代读取</text>
+<text x="151" y="357" font-size="23" fill="#526676" font-weight="400" text-anchor="start">设置 suspend，过渡读取使用 snapshot；排空旧批次。</text>
+<polyline points="101,377 101,400" fill="none" stroke="#607c89" stroke-width="3" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<rect x="56" y="400" width="1328" height="96" rx="18" fill="white" stroke="#cbd8dd" stroke-width="2"/>
+<rect x="76" y="423" width="50" height="50" rx="25" fill="#087f8c" stroke="none" stroke-width="2"/>
+<text x="101" y="457" font-size="26" fill="white" font-weight="700" text-anchor="middle">3</text>
+<text x="151" y="439" font-size="27" fill="#17324b" font-weight="700" text-anchor="start">恢复 PTE 与 TLB</text>
+<text x="151" y="476" font-size="23" fill="#526676" font-weight="400" text-anchor="start">恢复数据访问权限，清除旧翻译；仍处理在途旧异常。</text>
+<polyline points="101,496 101,519" fill="none" stroke="#607c89" stroke-width="3" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<rect x="56" y="519" width="1328" height="96" rx="18" fill="white" stroke="#cbd8dd" stroke-width="2"/>
+<rect x="76" y="542" width="50" height="50" rx="25" fill="#087f8c" stroke="none" stroke-width="2"/>
+<text x="101" y="576" font-size="26" fill="white" font-weight="700" text-anchor="middle">4</text>
+<text x="151" y="558" font-size="27" fill="#17324b" font-weight="700" text-anchor="start">关闭新读者入口</text>
+<text x="151" y="595" font-size="23" fill="#526676" font-weight="400" text-anchor="start">等待两组读者计数都归零，确认不再有人持有状态。</text>
+<polyline points="101,615 101,638" fill="none" stroke="#607c89" stroke-width="3" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<rect x="56" y="638" width="1328" height="96" rx="18" fill="white" stroke="#cbd8dd" stroke-width="2"/>
+<rect x="76" y="661" width="50" height="50" rx="25" fill="#17324b" stroke="none" stroke-width="2"/>
+<text x="101" y="695" font-size="26" fill="white" font-weight="700" text-anchor="middle">5</text>
+<text x="151" y="677" font-size="27" fill="#17324b" font-weight="700" text-anchor="start">释放会话存储</text>
+<text x="151" y="714" font-size="23" fill="#526676" font-weight="400" text-anchor="start">释放影像、索引、描述符、子影像和地址空间引用。</text>
+<rect x="56" y="785" width="1328" height="64" rx="12" fill="#e8f0ef" stroke="none" stroke-width="2"/>
+<text x="80" y="826" font-size="23" fill="#087f8c" font-weight="600" text-anchor="start">恢复权限失败时保留会话和缓冲区；不能让仍可能到来的异常访问已经释放的内存。</text>
+</svg>

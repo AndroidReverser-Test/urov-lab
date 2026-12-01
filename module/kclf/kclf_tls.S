@@ -5,7 +5,7 @@
  *
  * One pthread key owns each module's per-thread blocks. Its destructor uses
  * munmap, so this code and the key stay live until process exit (NODELETE).
- * Anonymous mappings supply zero-filled .tbss without allocator locks. Slow
+ * Private memfd mappings supply zero-filled .tbss without allocator locks. Slow
  * initialization blocks signals and rechecks the key, preventing a nested
  * signal handler from observing or replacing a partially initialized block.
  */
@@ -40,7 +40,7 @@ kclf_tls_resolve:
     .inst 0xd503245f
     // TLSDESC preserves every GPR except x0 and all SIMD registers. Save the
     // FP control/status and condition flags too. x18 is never used as scratch.
-    sub sp, sp, #800
+    sub sp, sp, #832                // last 32 bytes: random/name scratch
     stp x1, x2, [sp, #0]
     stp x3, x4, [sp, #16]
     stp x5, x6, [sp, #32]
@@ -103,19 +103,80 @@ kclf_tls_resolve:
 
     ldr x1, [x19, #KT_MEMSZ]
     ldr x2, [x19, #KT_ALIGN]
-    add x22, x1, x2
-    add x22, x22, #16               // mapping header and alignment slack
+    adds x22, x1, x2
+    b.cs .Lrestore_mask
+    adds x22, x22, #16              // mapping header and alignment slack
+    b.cs .Lrestore_mask
+    tbnz x22, #63, .Lrestore_mask   // ftruncate takes a signed length
+
+    // getrandom(16), accepting short reads and EINTR. No deterministic name
+    // or anonymous fallback on failure. All scratch lives in the saved frame.
+    mov x23, #0
+.Lrandom:
+    add x0, sp, #800
+    add x0, x0, x23
+    mov x1, #16
+    sub x1, x1, x23
+    mov x2, #0
+    mov x8, #278
+    svc #0
+    cmn x0, #4                     // -EINTR
+    b.eq .Lrandom
+    cmp x0, #0
+    b.le .Lrestore_mask
+    add x23, x23, x0
+    cmp x23, #16
+    b.lo .Lrandom
+
+    add x9, sp, #800
+    ldrb w10, [x9]
+    mov w11, #11
+    udiv w12, w10, w11
+    msub w10, w12, w11, w10
+    add w10, w10, #5               // name length 5..15
+    mov x11, #0
+    mov w12, #26
+.Lname:
+    add x13, x9, x11
+    ldrb w14, [x13, #1]
+    udiv w15, w14, w12
+    msub w14, w15, w12, w14
+    add w14, w14, #97              // 'a'..'z'
+    strb w14, [x13]
+    add x11, x11, #1
+    cmp x11, x10
+    b.lo .Lname
+    strb wzr, [x9, x10]
+    mov x0, x9                     // kernel adds "memfd:" exactly once
+    mov x1, #1                     // MFD_CLOEXEC
+    mov x8, #279                    // __NR_memfd_create
+    svc #0
+    tbnz x0, #63, .Lrestore_mask
+    mov x23, x0
+.Ltruncate:
+    mov x0, x23
+    mov x1, x22
+    mov x8, #46                     // __NR_ftruncate
+    svc #0
+    cmn x0, #4
+    b.eq .Ltruncate
+    cbnz x0, .Lclose_fd
     mov x0, #0
     mov x1, x22
     mov x2, #3                      // PROT_READ | PROT_WRITE
-    mov x3, #0x22                   // MAP_PRIVATE | MAP_ANONYMOUS
-    mov x4, #-1
+    mov x3, #2                      // MAP_PRIVATE: preserve per-thread/fork isolation
+    mov x4, x23
     mov x5, #0
     mov x8, #222                    // __NR_mmap
     svc #0
     cmn x0, #4095
-    b.hs .Lrestore_mask             // x21 is still zero on allocation failure
+    b.hs .Lclose_fd                 // x21 is still zero on allocation failure
     mov x21, x0
+.Lclose_fd:
+    mov x0, x23
+    mov x8, #57                     // __NR_close; VMA now owns the reference
+    svc #0
+    cbz x21, .Lrestore_mask
     str x22, [x21]
     ldr x1, [x19, #KT_ALIGN]
     sub x2, x1, #1
@@ -209,7 +270,7 @@ kclf_tls_resolve:
     ldp x25, x26, [sp, #192]
     ldp x27, x28, [sp, #208]
     ldp x29, x30, [sp, #224]
-    add sp, sp, #800
+    add sp, sp, #832
     ret
 .Lfatal:
     // Like bionic's dynamic TLS, address resolution cannot report ENOMEM.

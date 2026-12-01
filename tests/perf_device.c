@@ -5,6 +5,8 @@
 #include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <signal.h>
+#include <setjmp.h>
 #include <string.h>
 #include <sys/auxv.h>
 #include <asm/hwcap.h>
@@ -12,6 +14,7 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#include <ucontext.h>
 #include <urov/urov.h>
 #include "../test_config.h"
 
@@ -21,12 +24,41 @@ extern void perf_block(const void *, void *);
 extern unsigned perf_llsc_long(uint64_t *, const void *);
 extern unsigned perf_llsc_clrex(uint64_t *, const void *);
 extern unsigned perf_llsc_skip(uint64_t *, const void *);
+extern unsigned perf_llsc_optional(uint64_t *, const void *);
+extern unsigned char perf_optional_word[];
 extern unsigned perf_mutable(uint64_t *, const void *);
 extern unsigned perf_self(const void *);
 extern uint64_t perf_ldadd(void *, uint64_t);
 
 static struct urov_client client;
 static int active;
+static uint64_t optional_expected;
+static sigjmp_buf optional_jump;
+static volatile sig_atomic_t optional_result;
+static void optional_sigill(int sig, siginfo_t *si, void *context)
+{
+    const ucontext_t *uc = context;
+    (void)si;
+    optional_result = sig == SIGILL && uc->uc_mcontext.pc == (uintptr_t)perf_optional_word &&
+                      uc->uc_mcontext.regs[3] == optional_expected ? 0 : 80;
+    siglongjmp(optional_jump, 1);
+}
+/* Return 0 only for the expected SIGILL with the preceding read committed;
+ * 77 means native execution supports this instruction, not a passed fault. */
+static int optional_probe(uint64_t expected)
+{
+    uint64_t lock = 5;
+    struct sigaction action = {0}, previous;
+    optional_expected = expected;
+    optional_result = 77;
+    action.sa_sigaction = optional_sigill;
+    action.sa_flags = SA_SIGINFO;
+    sigemptyset(&action.sa_mask);
+    if (sigaction(SIGILL, &action, &previous)) return -1;
+    if (!sigsetjmp(optional_jump, 1)) (void)perf_llsc_optional(&lock, perf_pages);
+    if (sigaction(SIGILL, &previous, NULL)) return -1;
+    return optional_result;
+}
 #define CHECK(x) do { if (!(x)) { printf("FAIL line=%d errno=%d\n", __LINE__, errno); goto fail; } } while (0)
 static uint64_t now(void)
 {
@@ -65,6 +97,7 @@ int main(void)
     unsigned char *image = NULL;
     uint64_t lock = 5;
     unsigned native_long, native_clear, native_skip;
+    int optional_native;
     CHECK(page == 4096 || page == 16384);
     CHECK(!urov_client_init(&client, UROV_TEST_KEY) && !urov_query(&client, &info));
     image = mmap(NULL, page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -82,6 +115,8 @@ int main(void)
     native_skip = perf_llsc_skip(&lock, perf_pages);
     printf("NATIVE long=%u clear=%u skip=%u\n", native_long, native_clear, native_skip);
     CHECK(native_long == 0 && native_clear == 1 && native_skip == 1);
+    optional_native = optional_probe(perf_read(perf_pages));
+    CHECK(optional_native == 0 || optional_native == 77);
     for (unsigned s = 0; s < sizeof(sizes) / sizeof(sizes[0]); ++s) {
         unsigned n = sizes[s];
         if (n > info.max_pages || (size_t)n * page > 1048576) continue;
@@ -100,6 +135,15 @@ int main(void)
     CHECK(perf_llsc_long(&lock, perf_pages) == native_long && lock == 6);
     CHECK(perf_llsc_clrex(&lock, perf_pages) == native_clear && lock == 6);
     CHECK(perf_llsc_skip(&lock, perf_pages) == native_skip && lock == 6);
+    {
+        uint64_t tagged_lock = 5;
+        uint64_t *tagged = (void *)((uintptr_t)&tagged_lock | UINT64_C(0xab00000000000000));
+        const void *tagged_page = (void *)((uintptr_t)perf_pages | UINT64_C(0xff00000000000000));
+        CHECK(perf_llsc_long(tagged, tagged_page) == 0 && tagged_lock == 6);
+        CHECK(perf_llsc_clrex(tagged, tagged_page) == 1 && tagged_lock == 6);
+        CHECK(perf_llsc_skip(tagged, tagged_page) == 1 && tagged_lock == 6);
+        puts("PASS tagged LL/SC reservation, sampled read, CLREX and indirect-skip");
+    }
     for (unsigned i = 0; i < 4; ++i) CHECK(perf_mutable(&lock, perf_pages) == 1);
     void *reader_page = (void *)((uintptr_t)perf_patch_word & ~(page - 1));
     CHECK(!mprotect(reader_page, page, PROT_READ | PROT_WRITE | PROT_EXEC));
@@ -179,6 +223,17 @@ int main(void)
     CHECK(!urov_get_status(&client, &status) && status.failures == 0);
     CHECK(!urov_deactivate(&client));
     active = 0;
+    /* A fresh session publishes a complete branch map after earlier child and
+     * mutable-code tests. Probe in this task so fork cannot invalidate it. */
+    if (!optional_native) {
+        CHECK(!urov_register_pages(&client, desc, 1, &status));
+        active = 1;
+        CHECK(optional_probe(UINT64_C(0x6a6a6a6a6a6a6a6a)) == 0);
+        CHECK(!urov_get_status(&client, &status) && status.failures == 0);
+        CHECK(!urov_deactivate(&client));
+        active = 0;
+        puts("PASS optional LL/SC gap: native SIGILL and preceding overlay read preserved");
+    } else puts("SKIP optional LL/SC SIGILL: CPU implements LRCPC2");
     munmap(image, page);
     puts("PASS scale/LLSC-8192/CLREX/indirect-skip/native-code-change/proc-write/child-code-view");
     return 0;

@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 #include "emulate.h"
+#include "load_exec.h"
 
 static int valid_user(uint64_t address, uint64_t limit)
 {
@@ -10,9 +11,9 @@ int uro_emulate(const struct uro_view *v, uint32_t opcode, uint64_t esr,
                 uint64_t far, struct uro_regs *r)
 {
     struct uro_load d;
-    uint64_t values[2] = { 0, 0 };
+    uint8_t bytes[16];
     uint64_t offset, total;
-    unsigned element, byte;
+    unsigned byte;
     const uint64_t forbidden_iss = (UINT64_C(1) << 14) | /* acquire */
         (UINT64_C(7) << 11) | /* unhandled syndrome extensions */
         (UINT64_C(1) << 10) | (UINT64_C(1) << 9) |
@@ -43,11 +44,10 @@ int uro_emulate(const struct uro_view *v, uint32_t opcode, uint64_t esr,
         return URO_BAD_CONTEXT;
     if (uro_decode(opcode, r, &d))
         return URO_UNSUPPORTED;
-    /* decode.c also knows the SIMD&FP load forms the urov-z target-page
-     * backend commits through the task's FPSIMD state.  This shared GPR
-     * emulator (urov-x/urov-lab) has no vector register file in its model, so
-     * it keeps rejecting them exactly as before. */
-    if (d.vector || d.multi)
+    /* This legacy byte-view model has no FPSIMD file, exclusive monitor or
+     * ordering backend. Those classes are handled by urov-z, never silently
+     * downgraded to plain GPR loads here. */
+    if (d.vector || d.excl || d.acquire)
         return URO_UNSUPPORTED;
     total = d.total;
     if (d.address < v->base || d.address - v->base > URO_PAGE_SIZE - total ||
@@ -64,37 +64,11 @@ int uro_emulate(const struct uro_view *v, uint32_t opcode, uint64_t esr,
             return URO_BAD_SYNDROME;
     }
     offset = d.address - v->base;
-    for (element = 0; element < d.count; ++element) {
-        uint64_t value = 0;
-        for (byte = 0; byte < d.size; ++byte) {
-            uint64_t pos = offset + element * d.size + byte;
-            uint8_t b;
-            if (pos >= v->overlay_offset &&
-                pos - v->overlay_offset < v->overlay_len)
-                b = v->fake[pos - v->overlay_offset];
-            else
-                b = v->original[pos];
-            value |= (uint64_t)b << (byte * 8U);
-        }
-        if (d.sign_extend && d.size < 8U &&
-            (value & (UINT64_C(1) << (d.size * 8U - 1U))))
-            value |= (~UINT64_C(0)) << (d.size * 8U);
-        if (d.dest_bits == 32)
-            value &= UINT64_C(0xffffffff);
-        values[element] = value;
+    for (byte = 0; byte < total; ++byte) {
+        uint64_t pos = offset + byte;
+        bytes[byte] = pos >= v->overlay_offset && pos - v->overlay_offset < v->overlay_len ?
+                      v->fake[pos - v->overlay_offset] : v->original[pos];
     }
-    /* No failing validation, helper call, or source-byte read follows the
-     * first commit. Caller owns the stable destination register buffer. */
-    if (d.rt != 31U)
-        r->x[d.rt] = values[0];
-    if (d.count == 2U && d.rt2 != 31U)
-        r->x[d.rt2] = values[1];
-    if (d.writeback) {
-        if (d.rn == 31U)
-            r->sp = d.wb;
-        else
-            r->x[d.rn] = d.wb;
-    }
-    r->pc += 4U;
+    uro_load_commit_gpr(&d, bytes, r->x, &r->sp, &r->pc);
     return URO_OK;
 }

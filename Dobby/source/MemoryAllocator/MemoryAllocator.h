@@ -82,7 +82,12 @@ struct MemoryAllocator {
     if (!result) {
       {
         auto page = OSMemory::Allocate(OSMemory::PageSize(), kNoAccess);
-        OSMemory::SetPermission(page, OSMemory::PageSize(), is_exec ? kReadExecute : kReadWrite);
+        if (!page)
+          return {};
+        if (!OSMemory::SetPermission(page, OSMemory::PageSize(), is_exec ? kReadExecute : kReadWrite)) {
+          OSMemory::Free(page, OSMemory::PageSize());
+          return {};
+        }
         auto page_allocator = new simple_linear_allocator_t((uint8_t *)page, OSMemory::PageSize());
         if (is_exec)
           code_page_allocators.push_back(page_allocator);

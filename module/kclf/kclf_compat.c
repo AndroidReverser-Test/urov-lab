@@ -176,7 +176,8 @@ int kclf_compat_init(void)
                        (kclf_mmap_lock_off < 0 && kclf_ks.mmap_read_lock && kclf_ks.mmap_read_unlock));
     /* These exported prototypes are stable in the inspected 5.x..6.16 family.
      * Newer kernels need both BTF prototypes; a vendor ABI mismatch always
-     * disables this optional path without breaking ordinary file loading. */
+     * disables shmem allocation. Requests then fail explicitly rather than
+     * allocating anonymous transient memory, including ordinary-file loads. */
     kclf_tmp_backing = kclf_ks.shmem_file_setup && kclf_ks.kernel_write &&
                        (file_abi == 1 || (!file_abi && kver < VERSION(6, 17, 0)));
     logki("kclf: kernel=%x btf=%s mm=%d mmap_lock=%d regs=%d vma=%s\n", kver, kclf_btf_source, kclf_mm_off,

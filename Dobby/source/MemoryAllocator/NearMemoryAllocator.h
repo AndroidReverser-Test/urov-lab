@@ -102,9 +102,12 @@ struct NearMemoryAllocator {
       {
         auto page = OSMemory::Allocate(OSMemory::PageSize(), kNoAccess, unused_page);
         if (page != unused_page) {
-          FATAL_LOG("allocate unused page failed");
+          return {};
         }
-        OSMemory::SetPermission(unused_page, OSMemory::PageSize(), is_exec ? kReadExecute : kReadWrite);
+        if (!OSMemory::SetPermission(page, OSMemory::PageSize(), is_exec ? kReadExecute : kReadWrite)) {
+          OSMemory::Free(page, OSMemory::PageSize());
+          return {};
+        }
         DEBUG_LOG("step-2 unused page: %p", unused_page);
         auto page_allocator = new simple_linear_allocator_t((uint8_t *)unused_page, OSMemory::PageSize());
         if (is_exec)

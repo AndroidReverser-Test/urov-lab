@@ -1,0 +1,52 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1440" height="802" viewBox="0 0 1440 802" role="img" aria-label="内核代读：在真正交付内容的位置接管">
+<title>内核代读：在真正交付内容的位置接管</title><desc>用户态权限异常不是所有读取的必经之路，因此还需要两类补充处理。</desc>
+<defs><marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#607c89"/></marker></defs>
+<style>text{font-family:"Microsoft YaHei","Noto Sans CJK SC",sans-serif} .mono{font-family:Consolas,"Microsoft YaHei",monospace}</style>
+<rect x="0" y="0" width="1440" height="802" rx="0" fill="#f5f7f6" stroke="none" stroke-width="2"/>
+<rect x="54" y="46" width="58" height="48" rx="12" fill="#087f8c" stroke="none" stroke-width="2"/>
+<text x="83" y="79" font-size="25" fill="white" font-weight="700" text-anchor="middle">04</text>
+<text x="132" y="81" font-size="34" fill="#17324b" font-weight="700" text-anchor="start">内核代读：在真正交付内容的位置接管</text>
+<text x="56" y="124" font-size="22" fill="#526676" font-weight="400" text-anchor="start">用户态权限异常不是所有读取的必经之路，因此还需要两类补充处理。</text>
+<text x="56" y="177" font-size="25" fill="#087f8c" font-weight="700" text-anchor="start">A  已复制成字节：修改成功返回范围内的结果</text>
+<rect x="56" y="204" width="342" height="188" rx="18" fill="white" stroke="#cbd8dd" stroke-width="2"/>
+<rect x="76" y="227" width="5" height="30" rx="2" fill="#17324b" stroke="none" stroke-width="2"/>
+<text x="96" y="252" font-size="27" fill="#17324b" font-weight="700" text-anchor="start">原生读取</text>
+<text x="81" y="295" font-size="23" fill="#526676" font-weight="400" text-anchor="start">经过 access_remote_vm</text>
+<text x="81" y="331" font-size="23" fill="#526676" font-weight="400" text-anchor="start">Linux 先完成权限检查</text>
+<text x="81" y="367" font-size="23" fill="#526676" font-weight="400" text-anchor="start">并返回已读取长度</text>
+<rect x="474" y="204" width="418" height="188" rx="18" fill="white" stroke="#cbd8dd" stroke-width="2"/>
+<rect x="494" y="227" width="5" height="30" rx="2" fill="#087f8c" stroke="none" stroke-width="2"/>
+<text x="514" y="252" font-size="27" fill="#087f8c" font-weight="700" text-anchor="start">替换缓冲区片段</text>
+<text x="499" y="295" font-size="23" fill="#526676" font-weight="400" text-anchor="start">找到返回范围内的受管页</text>
+<text x="499" y="331" font-size="23" fill="#526676" font-weight="400" text-anchor="start">对应字节改为 image</text>
+<text x="499" y="367" font-size="23" fill="#526676" font-weight="400" text-anchor="start">其余片段保留原结果</text>
+<rect x="968" y="204" width="416" height="188" rx="18" fill="white" stroke="#cbd8dd" stroke-width="2"/>
+<rect x="988" y="227" width="5" height="30" rx="2" fill="#17324b" stroke="none" stroke-width="2"/>
+<text x="1008" y="252" font-size="27" fill="#17324b" font-weight="700" text-anchor="start">继续交付给调用者</text>
+<text x="993" y="295" font-size="23" fill="#526676" font-weight="400" text-anchor="start">原生读取通路继续返回</text>
+<text x="993" y="331" font-size="23" fill="#526676" font-weight="400" text-anchor="start">长度与错误沿用原生语义</text>
+<polyline points="398,300 474,300" fill="none" stroke="#607c89" stroke-width="3" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<polyline points="892,300 968,300" fill="none" stroke="#607c89" stroke-width="3" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<text x="56" y="451" font-size="25" fill="#b86716" font-weight="700" text-anchor="start">B  返回页面引用：提供独立的影像页</text>
+<rect x="56" y="478" width="342" height="188" rx="18" fill="white" stroke="#cbd8dd" stroke-width="2"/>
+<rect x="76" y="501" width="5" height="30" rx="2" fill="#17324b" stroke="none" stroke-width="2"/>
+<text x="96" y="526" font-size="27" fill="#17324b" font-weight="700" text-anchor="start">原生 GUP 取页</text>
+<text x="81" y="569" font-size="23" fill="#526676" font-weight="400" text-anchor="start">返回页面引用数组</text>
+<text x="81" y="605" font-size="23" fill="#526676" font-weight="400" text-anchor="start">判断是否属于受支持路径</text>
+<text x="81" y="641" font-size="23" fill="#526676" font-weight="400" text-anchor="start">确认 GET / PIN 引用规则</text>
+<rect x="474" y="478" width="418" height="188" rx="18" fill="white" stroke="#cbd8dd" stroke-width="2"/>
+<rect x="494" y="501" width="5" height="30" rx="2" fill="#b86716" stroke="none" stroke-width="2"/>
+<text x="514" y="526" font-size="27" fill="#b86716" font-weight="700" text-anchor="start">制作独立副本</text>
+<text x="499" y="569" font-size="23" fill="#526676" font-weight="400" text-anchor="start">分配一张物理页</text>
+<text x="499" y="605" font-size="23" fill="#526676" font-weight="400" text-anchor="start">在影像锁内复制完整页</text>
+<text x="499" y="641" font-size="23" fill="#526676" font-weight="400" text-anchor="start">正确归还旧页、接续新页</text>
+<rect x="968" y="478" width="416" height="188" rx="18" fill="white" stroke="#cbd8dd" stroke-width="2"/>
+<rect x="988" y="501" width="5" height="30" rx="2" fill="#17324b" stroke="none" stroke-width="2"/>
+<text x="1008" y="526" font-size="27" fill="#17324b" font-weight="700" text-anchor="start">后续复制使用新页</text>
+<text x="993" y="569" font-size="23" fill="#526676" font-weight="400" text-anchor="start">调用者持有自己的副本</text>
+<text x="993" y="605" font-size="23" fill="#526676" font-weight="400" text-anchor="start">按约定释放页面引用</text>
+<polyline points="398,574 474,574" fill="none" stroke="#607c89" stroke-width="3" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<polyline points="892,574 968,574" fill="none" stroke="#607c89" stroke-width="3" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<rect x="56" y="704" width="1328" height="64" rx="12" fill="#e8f0ef" stroke="none" stroke-width="2"/>
+<text x="80" y="745" font-size="23" fill="#087f8c" font-weight="600" text-anchor="start">页面内容和引用账本必须一起处理：不能把模块反复更新的 image 直接交给外部持有。</text>
+</svg>

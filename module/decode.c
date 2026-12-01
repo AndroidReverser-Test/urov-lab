@@ -3,15 +3,6 @@
 
 #define URO_U64_MAX (~(uint64_t)0)
 
-/* AArch64 load-exclusive encodings (ARM ARM C6.2): the access size is [31:30],
- * [29:21] and [15:10] are fixed apart from the acquire bit 15, and Rn/Rt (plus
- * Rt2 for the pair form) carry the registers. */
-#define URO_EXCL_LD_MASK 0x3ffffc00U
-#define URO_EXCL_LDXR 0x085f7c00U
-#define URO_EXCL_LDAXR 0x085ffc00U
-#define URO_EXCL_LDP_MASK 0x3f600000U
-#define URO_EXCL_LDP 0x08600000U
-
 static int add_magnitude(uint64_t base, uint64_t magnitude, int negative,
                          uint64_t *result)
 {
@@ -38,11 +29,16 @@ static int add_immediate(uint64_t base, unsigned field, unsigned bits,
     return add_magnitude(base, magnitude << scale, negative, result);
 }
 
-static int base_value(const struct uro_regs *regs, unsigned rn, uint64_t *base)
+static int load_base(const uint64_t *x, uint64_t sp, unsigned rn, uint64_t *base)
 {
-    *base = rn == 31 ? regs->sp : regs->x[rn];
+    *base = rn == 31 ? sp : x[rn];
     /* CheckSPAlignment tests SP itself, not the effective address. */
     return rn == 31 && (*base & 15U) ? -1 : 0;
+}
+
+static int base_value(const struct uro_regs *regs, unsigned rn, uint64_t *base)
+{
+    return load_base(regs->x, regs->sp, rn, base);
 }
 
 static int single_type(uint32_t insn, struct uro_load *load)
@@ -68,19 +64,17 @@ static int single_type(uint32_t insn, struct uro_load *load)
     return -1; /* Stores, prefetches, and reserved size/opc combinations. */
 }
 
-static int register_offset(uint32_t insn, const struct uro_regs *regs,
+static inline __attribute__((always_inline)) int load_register_offset(uint32_t insn, const uint64_t *x,
                             uint64_t base, unsigned shift, uint64_t *address)
 {
     unsigned rm = (insn >> 16) & 31U;
     unsigned option = (insn >> 13) & 7U;
-    uint64_t value = rm == 31 ? 0 : regs->x[rm];
+    uint64_t value = rm == 31 ? 0 : x[rm];
     uint64_t magnitude;
     int negative = 0;
     switch (option) {
     case 2: /* UXTW */
         value &= 0xffffffffU;
-        break;
-    case 3: /* LSL (UXTX) */
         break;
     case 6: /* SXTW */
         value &= 0xffffffffU;
@@ -88,7 +82,8 @@ static int register_offset(uint32_t insn, const struct uro_regs *regs,
         if (negative)
             value = ((~value) + 1U) & 0xffffffffU;
         break;
-    case 7: /* SXTX */
+    case 3: /* LSL/UXTX and SXTX have identical 64-bit offset bits. */
+    case 7: /* Interpret a negative two's-complement offset before scaling. */
         negative = (value >> 63) != 0;
         if (negative)
             value = (~value) + 1U;
@@ -102,302 +97,265 @@ static int register_offset(uint32_t insn, const struct uro_regs *regs,
     return add_magnitude(base, magnitude << shift, negative, address);
 }
 
-/* SIMD&FP load element width.  opc[0] is the load bit, so a store is rejected
- * and keeps its native fault; opc[1] selects the 128-bit form and is only
- * allocated together with size == 0.  scale is the log2 of the access size,
- * which is what the imm12/S forms scale their offsets by. */
-static int simd_size(uint32_t insn, unsigned *size, unsigned *scale)
+static int register_offset(uint32_t insn, const struct uro_regs *regs,
+                            uint64_t base, unsigned shift, uint64_t *address)
 {
-    unsigned size_log2 = insn >> 30;
-    unsigned opc = (insn >> 22) & 3U;
+    return load_register_offset(insn, regs->x, base, shift, address);
+}
 
-    if (!(opc & 1U))
-        return -1;
-    if (opc & 2U) {
-        if (size_log2 != 0)
-            return -1;
-        *size = 16;
-        *scale = 4;
-    } else {
-        *size = 1U << size_log2;
-        *scale = size_log2;
+/* Shared by SIMD and GPR immediate/register loads. */
+static inline __attribute__((always_inline)) int load_single_type(uint32_t insn, struct uro_load *d, unsigned *scale)
+{
+    unsigned opc = (insn >> 22) & 3U;
+    *scale = insn >> 30;
+    d->count = 1;
+    if (!d->vector) return single_type(insn, d);
+    if (!(opc & 1U) || ((opc & 2U) && *scale)) return -1;
+    if (opc & 2U) *scale = 4;
+    d->size = 1U << *scale;
+    d->dest_bits = d->size * 8U;
+    return 0;
+}
+
+static inline __attribute__((always_inline)) int load_index(uint64_t base, unsigned field, unsigned bits,
+                       unsigned scale, unsigned mode, struct uro_load *d)
+{
+    uint64_t offset_address;
+    d->writeback = mode == 1U || mode == 3U;
+    if (d->writeback && !d->vector && d->rn != 31U &&
+        (d->rn == d->rt || (d->count == 2U && d->rn == d->rt2))) return -1;
+    if (mode == 1U) {
+        uint64_t sign = (uint64_t)1 << (bits - 1U);
+        /* Post-index writeback is modulo register arithmetic, not a second
+         * memory access. It may legitimately produce an unmapped pointer. */
+        d->address = base;
+        d->wb = base + ((((uint64_t)field ^ sign) - sign) << scale);
+        return 0;
+    }
+    if (add_immediate(base, field, bits, scale, &offset_address)) return -1;
+    d->address = mode == 1U ? base : offset_address;
+    if (d->writeback) d->wb = offset_address;
+    return 0;
+}
+
+/* All AdvSIMD structures share base/post-index calculation. Rm==Rn is legal:
+ * both operands are sampled before writeback (including a negative offset).
+ * Unlike GPR writeback, a V destination never aliases the base. */
+static int structure_address(uint32_t insn, const uint64_t *x, uint64_t sp,
+                              struct uro_load *d)
+{
+    unsigned rm = (insn >> 16) & 31U, post = (insn >> 23) & 1U;
+    uint64_t offset;
+    if ((!post && rm) || load_base(x, sp, d->rn, &d->address)) return -1;
+    if (post) {
+        offset = rm == 31U ? d->total : x[rm];
+        d->wb = d->address + offset;
+        d->writeback = 1;
     }
     return 0;
 }
 
-/* LD1/LD2/LD3/LD4 (multiple structures), including the post-index forms.
- * Fixed group bits: bits 31==0, 29:24==001100, 23 selects post-index, 22 is
- * the load bit, 21 must be zero, 20:16 is Rm (11111 means the immediate
- * post-index form), 15:12 is the opcode and 11:10 the element size. */
-static int multi_structure(uint32_t insn, const struct uro_regs *regs,
-                           struct uro_load *load)
+static inline __attribute__((always_inline)) int load_structure(uint32_t insn, const uint64_t *x, uint64_t sp,
+                           struct uro_load *d)
 {
-    unsigned q = (insn >> 30) & 1U;
-    unsigned post = (insn >> 23) & 1U;
-    unsigned rm = (insn >> 16) & 31U;
-    unsigned opcode = (insn >> 12) & 15U;
-    unsigned size_log2 = (insn >> 10) & 3U;
-    unsigned rn = (insn >> 5) & 31U;
-    unsigned datasize, esize, elements, rpt, selem, total;
-    unsigned r, s;
-    uint64_t base, offset, wb;
-
-    if (!(insn & (1U << 22)) || (insn & (1U << 21)))
-        return -1; /* Store or architecturally unallocated. */
-    if (!post && rm != 0)
-        return -1; /* No-offset form requires bits 20:16 == 0. */
-    switch (opcode) {
-    case 0x2: rpt = 4; selem = 1; break; /* LD1, four registers */
-    case 0x6: rpt = 3; selem = 1; break; /* LD1, three registers */
-    case 0xa: rpt = 2; selem = 1; break; /* LD1, two registers */
-    case 0x7: rpt = 1; selem = 1; break; /* LD1, one register */
-    case 0x8: rpt = 1; selem = 2; break; /* LD2 */
-    case 0x4: rpt = 1; selem = 3; break; /* LD3 */
-    case 0x0: rpt = 1; selem = 4; break; /* LD4 */
-    default: return -1;
-    }
-    datasize = 8U << q;
-    esize = 1U << size_log2;
-    if (size_log2 == 3U && q == 0U && selem > 1U)
-        return -1; /* 1D forms are UNDEF for LD2/LD3/LD4. */
-    elements = datasize / esize;
-    total = rpt * selem * datasize;
-    if (!total || total > 64U)
-        return -1;
-    if (base_value(regs, rn, &base))
-        return -1;
-    if (post) {
-        /* Rt names a V register, so a destination cannot alias the GPR base;
-         * only the base/offset-register pairing is constrained. */
-        if (rm == 31U) {
-            offset = total;
-        } else {
-            if (rm == rn && rn != 31U)
-                return -1;
-            offset = regs->x[rm];
+    unsigned q = (insn >> 30) & 1U, sz = (insn >> 10) & 3U;
+    unsigned op = (insn >> 12) & 15U, scale = sz;
+    if (!(insn & (1U << 22))) return -1;
+    d->vector = 1;
+    d->size = 8U << q;
+    d->nregs = 1;
+    if (!(insn & (1U << 24))) {
+        if (insn & (1U << 21)) return -1;
+        switch (op) {
+        case 0x2: d->nregs = 4; d->selem = 1; break;
+        case 0x6: d->nregs = 3; d->selem = 1; break;
+        case 0xa: d->nregs = 2; d->selem = 1; break;
+        case 0x7: d->selem = 1; break;
+        case 0x8: d->selem = 2; break;
+        case 0x4: d->selem = 3; break;
+        case 0x0: d->selem = 4; break;
+        default: return -1;
         }
-        if (add_magnitude(base, offset, 0, &wb))
-            return -1;
-        load->address = base;
-        load->wb = wb;
-        load->writeback = 1;
+        if (sz == 3U && !q && d->selem > 1U) return -1;
+        d->multi = 1;
+        d->esize = 1U << sz;
+        d->count = d->nregs * d->selem;
+        d->total = d->count * d->size;
     } else {
-        load->address = base;
-        load->wb = 0;
-        load->writeback = 0;
+        unsigned s = (insn >> 12) & 1U;
+        unsigned index = (q << 3) | (s << 2) | sz;
+        scale = (insn >> 14) & 3U;
+        d->selem = (((insn >> 13) & 1U) << 1) + ((insn >> 21) & 1U) + 1U;
+        d->count = d->selem;
+        if (scale == 3U) {
+            if (s) return -1;
+            d->replicate = 1;
+            scale = sz;
+        } else {
+            if (scale == 1U && (sz & 1U)) return -1;
+            if (scale == 2U) {
+                if (sz & 2U) return -1;
+                if (sz & 1U) {
+                    if (s) return -1;
+                    scale = 3U;
+                }
+            }
+            index >>= scale;
+            d->lane = (index << scale) + 1U;
+            d->size = 16; /* lane insertion preserves the whole V register */
+        }
+        d->esize = 1U << scale;
+        d->total = d->count * d->esize;
     }
-    load->vector = 1;
-    load->multi = 1;
-    load->nregs = rpt;
-    load->selem = selem;
-    load->esize = esize;
-    load->elements = elements;
-    load->size = datasize;
-    load->count = rpt * selem;
-    load->total = total;
-    load->dest_bits = datasize * 8U;
-    load->rt2 = 31;
-    for (r = 0; r < rpt; ++r)
-        for (s = 0; s < selem; ++s)
-            load->dst[r * selem + s] = (load->rt + r + s) & 31U;
+    d->elements = d->size >> scale;
+    d->dest_bits = d->size * 8U;
+    /* Fixed slots keep the plan in scalar temporaries. A variable-index store
+     * here forces the whole descriptor onto the stack in the kernel build. */
+    d->dst[0] = d->rt;
+    d->dst[1] = d->count > 1U ? (d->rt + 1U) & 31U : 0;
+    d->dst[2] = d->count > 2U ? (d->rt + 2U) & 31U : 0;
+    d->dst[3] = d->count > 3U ? (d->rt + 3U) & 31U : 0;
+    return structure_address(insn, x, sp, d);
+}
+
+int uro_decode_load(uint32_t insn, const uint64_t x[31], uint64_t sp,
+                    uint64_t pc, struct uro_load *out)
+{
+    struct uro_load d = {0};
+    uint64_t base;
+    unsigned group = (insn >> 24) & 0x3fU;
+    unsigned mode, opc, scale;
+    if (!x || !out || (pc & 3U)) return -1;
+    d.rt = insn & 31U;
+    d.rt2 = 31;
+    d.rn = (insn >> 5) & 31U;
+    d.vector = (insn >> 26) & 1U;
+
+    /* Group by addressing family without an indirect branch in the hot path. */
+    if ((group & ~5U) == 0x38U) {
+        /* LDAPR shares the register-offset major group with LDR. */
+        if ((insn & 0x3ffffc00U) == 0x38bfc000U) {
+            d.feature = URO_LOAD_RCPC;
+            d.size = 1U << (insn >> 30);
+            d.count = 1;
+            d.dest_bits = d.size == 8 ? 64 : 32;
+            d.acquire = 1;
+            if (load_base(x, sp, d.rn, &d.address)) return -1;
+        } else {
+            if (load_single_type(insn, &d, &scale) || load_base(x, sp, d.rn, &base)) return -1;
+            if (insn & (1U << 24)) {
+                if (add_magnitude(base, (uint64_t)((insn >> 10) & 4095U) << scale,
+                                  0, &d.address)) return -1;
+            } else if (insn & (1U << 21)) {
+                if ((insn & 0xc00U) != 0x800U ||
+                    load_register_offset(insn, x, base,
+                                         (insn & 0x1000U) ? scale : 0U, &d.address)) return -1;
+            } else {
+                mode = (insn >> 10) & 3U;
+                /* LDTR[B/H/SB/SH/SW] is ordinary unscaled access at EL0.
+                 * SIMD mode 10 is unallocated, NOT a vector LDTR alias. */
+                if (d.vector && mode == 2U) return -1;
+                if (load_index(base, (insn >> 12) & 511U, 9, 0, mode, &d)) return -1;
+            }
+        }
+    } else if ((group & ~4U) == 0x18U) { /* GPR/SIMD literal */
+        opc = insn >> 30;
+        if (opc == 3U) return -1;
+        d.count = 1;
+        d.rn = 31;
+        d.size = d.vector ? (4U << opc) : (opc == 1U ? 8U : 4U);
+        d.dest_bits = d.vector ? d.size * 8U : (opc == 0U ? 32U : 64U);
+        d.sign_extend = !d.vector && opc == 2U;
+        if (add_immediate(pc, (insn >> 5) & 0x7ffffU, 19, 2, &d.address)) return -1;
+    } else if ((group & ~5U) == 0x28U) { /* LDP/LDNP/LDPSW */
+        opc = insn >> 30;
+        mode = (insn >> 23) & 3U;
+        if (!(insn & (1U << 22)) || opc == 3U ||
+            (!d.vector && opc == 1U && mode == 0U)) return -1;
+        scale = d.vector ? 2U + opc : (opc == 2U ? 3U : 2U);
+        d.size = 1U << scale;
+        d.count = 2;
+        d.rt2 = (insn >> 10) & 31U;
+        d.dest_bits = d.vector ? d.size * 8U : (opc == 0U ? 32U : 64U);
+        d.sign_extend = !d.vector && opc == 1U;
+        if (d.rt == d.rt2 || load_base(x, sp, d.rn, &base) ||
+            load_index(base, (insn >> 15) & 127U, 7, scale, mode, &d)) return -1;
+    } else if (group == 0x08U) { /* Exclusive loads and LDAR/LDLAR */
+        if ((insn & 0x3fff7c00U) == 0x085f7c00U) {
+            d.excl = 1;
+            d.count = 1;
+            d.acquire = (insn >> 15) & 1U;
+        } else if ((insn & 0xbfff0000U) == 0x887f0000U) {
+            d.excl = 2;
+            d.count = 2;
+            d.rt2 = (insn >> 10) & 31U;
+            if (d.rt == d.rt2) return -1;
+            d.acquire = (insn >> 15) & 1U;
+        } else if ((insn & 0x3fff7c00U) == 0x08df7c00U) {
+            d.count = 1;
+            d.acquire = 1; /* a full acquire also satisfies LDLAR */
+            if (!(insn & (1U << 15))) d.feature = URO_LOAD_LOR;
+        } else return -1;
+        d.size = 1U << (insn >> 30);
+        d.dest_bits = d.size == 8U ? 64U : 32U;
+        if (load_base(x, sp, d.rn, &d.address)) return -1;
+    } else if ((group & ~4U) == 0x19U) {
+        d.feature = URO_LOAD_RCPC3;
+        if (d.vector) { /* FEAT_LRCPC3 LDAPUR B/H/S/D/Q */
+            if ((insn & 0x3f200c00U) != 0x1d000800U ||
+                load_single_type(insn, &d, &scale) || load_base(x, sp, d.rn, &base) ||
+                add_immediate(base, (insn >> 12) & 511U, 9, 0, &d.address)) return -1;
+        } else if ((insn & 0xbffffc00U) == 0x99c00800U) {
+            /* FEAT_LRCPC3 LDAPR W/X, [Rn], #4/#8 */
+            d.size = 1U << (insn >> 30);
+            d.count = 1;
+            d.dest_bits = d.size * 8U;
+            if (load_base(x, sp, d.rn, &base) ||
+                load_index(base, d.size, 9, 0, 1, &d)) return -1;
+        } else if ((insn & 0xbfe0ec00U) == 0x99400800U) {
+            /* FEAT_LRCPC3 LDIAPP; Rt2 is bits 20:16, bit 12 suppresses WB. */
+            d.size = 1U << (insn >> 30);
+            d.count = 2;
+            d.rt2 = (insn >> 16) & 31U;
+            d.dest_bits = d.size * 8U;
+            if (d.rt == d.rt2 || load_base(x, sp, d.rn, &base) ||
+                load_index(base, (insn & 0x1000U) ? 0U : d.size * 2U,
+                           9, 0, (insn & 0x1000U) ? 0U : 1U, &d)) return -1;
+        } else { /* FEAT_LRCPC2 LDAPUR[B/H/SB/SH/SW] */
+            d.feature = URO_LOAD_RCPC2;
+            if ((insn & 0x3f200c00U) != 0x19000000U || single_type(insn, &d) ||
+                load_base(x, sp, d.rn, &base) ||
+                add_immediate(base, (insn >> 12) & 511U, 9, 0, &d.address)) return -1;
+        }
+        d.acquire = 1;
+    } else if ((group & ~1U) == 0x0cU) {
+        if ((insn & 0xbffffc00U) == 0x0d418400U) {
+            /* FEAT_LRCPC3 LDAP1 {Vt.D}[0/1]. Other Rm!=0 no-index
+             * structure encodings stay unallocated. */
+            d.size = 16;
+            d.count = d.nregs = d.selem = 1;
+            d.esize = d.total = 8;
+            d.elements = 2;
+            d.lane = ((insn >> 27) & 8U) + 1U;
+            d.dst[0] = d.rt;
+            d.dest_bits = 128;
+            d.acquire = 1;
+            d.feature = URO_LOAD_RCPC3;
+            if (load_base(x, sp, d.rn, &d.address)) return -1;
+        } else if ((insn >> 31) || load_structure(insn, x, sp, &d)) return -1;
+    } else return -1;
+    if (!d.total) d.total = (uint64_t)d.size * d.count;
+    if (!d.total || d.total > 64U || d.total - 1U > URO_U64_MAX - d.address) return -1;
+    /* Exclusive alignment is independent of CPU features. Ordered alignment
+     * depends on FEAT_LSE2 and SCTLR.nAA; the OS backend validates it. */
+    if (d.excl && (d.address & (d.total - 1U))) return -1;
+    *out = d;
     return 0;
 }
 
 int uro_decode(uint32_t insn, const struct uro_regs *regs, struct uro_load *out)
 {
-    struct uro_load load = { 0 };
-    uint64_t base;
-    unsigned mode, opc;
-    if (!regs || !out || (regs->pc & 3U))
-        return -1;
-
-    load.rt = insn & 31U;
-    load.rt2 = 31;
-    load.rn = (insn >> 5) & 31U;
-    if ((insn & 0x3f000000U) == 0x39000000U) {
-        /* GPR load/store unsigned scaled imm12; bit 26 excludes SIMD. */
-        uint64_t offset = (uint64_t)((insn >> 10) & 4095U) << (insn >> 30);
-        if (single_type(insn, &load) || base_value(regs, load.rn, &base) ||
-            add_magnitude(base, offset, 0, &load.address))
-            return -1;
-    } else if ((insn & 0x3f000000U) == 0x38000000U) {
-        if (single_type(insn, &load) || base_value(regs, load.rn, &base))
-            return -1;
-        if (insn & (1U << 21)) {
-            /* Register-offset form requires bits 11:10 == 10. */
-            if ((insn & 0x00000c00U) != 0x00000800U ||
-                register_offset(insn, regs, base,
-                                (insn & (1U << 12)) ? insn >> 30 : 0U,
-                                &load.address))
-                return -1;
-        } else {
-            mode = (insn >> 10) & 3U;
-            if (mode == 2)
-                return -1; /* LDTR unprivileged family is not supported. */
-            load.writeback = mode != 0;
-            if (load.writeback && load.rn != 31 && load.rn == load.rt)
-                return -1; /* Constrained-unpredictable writeback overlap. */
-            if (add_immediate(base, (insn >> 12) & 511U, 9, 0, &load.wb))
-                return -1;
-            load.address = mode == 1 ? base : load.wb;
-            if (!load.writeback)
-                load.wb = 0;
-        }
-    } else if ((insn & URO_EXCL_LD_MASK) == URO_EXCL_LDXR ||
-               (insn & URO_EXCL_LD_MASK) == URO_EXCL_LDAXR) {
-        /* Load-exclusive: an ordinary load that also creates a reservation on
-         * the address it reads.  A trapped read has to reproduce that
-         * reservation, so the decoder reports it like any other load. */
-        unsigned log2 = insn >> 30;
-
-        load.size = 1U << log2;
-        load.count = 1;
-        load.dest_bits = log2 == 3U ? 64 : 32;
-        load.excl = 1;
-        load.acquire = (insn >> 15) & 1U;
-        if (base_value(regs, load.rn, &base))
-            return -1;
-        load.address = base;
-    } else if ((insn & URO_EXCL_LDP_MASK) == URO_EXCL_LDP) {
-        /* Load-exclusive pair: two elements under one reservation. */
-        unsigned log2 = insn >> 30;
-
-        load.size = 1U << log2;
-        load.count = 2;
-        load.dest_bits = log2 == 3U ? 64 : 32;
-        load.rt2 = (insn >> 10) & 31U;
-        load.excl = 2;
-        load.acquire = (insn >> 15) & 1U;
-        if (base_value(regs, load.rn, &base))
-            return -1;
-        load.address = base;
-    } else if ((insn & 0x3f000000U) == 0x18000000U) {
-        /* GPR literal loads, signed imm19 scaled by four. */
-        opc = insn >> 30;
-        if (opc == 3)
-            return -1; /* PRFM */
-        load.size = opc == 1 ? 8 : 4;
-        load.count = 1;
-        load.dest_bits = opc == 0 ? 32 : 64;
-        load.sign_extend = opc == 2;
-        load.rn = 31; /* No base register is read for literal addressing. */
-        if (add_immediate(regs->pc, (insn >> 5) & 0x7ffffU, 19, 2, &load.address))
-            return -1;
-    } else if ((insn & 0x3e000000U) == 0x28000000U) {
-        /* GPR pair; fixed bit 26==0 excludes all FP/SIMD variants. */
-        opc = insn >> 30;
-        mode = (insn >> 23) & 3U;
-        if (!(insn & (1U << 22)) || opc == 3 || (opc == 1 && mode == 0))
-            return -1;
-        load.size = opc == 2 ? 8 : 4;
-        load.count = 2;
-        load.dest_bits = opc == 0 ? 32 : 64;
-        load.sign_extend = opc == 1;
-        load.rt2 = (insn >> 10) & 31U;
-        load.writeback = mode == 1 || mode == 3;
-        if (load.rt == load.rt2 ||
-            (load.writeback && load.rn != 31 &&
-             (load.rn == load.rt || load.rn == load.rt2)) ||
-            base_value(regs, load.rn, &base))
-            return -1;
-        if (add_immediate(base, (insn >> 15) & 127U, 7,
-                          load.size == 8 ? 3 : 2, &load.wb))
-            return -1;
-        load.address = mode == 1 ? base : load.wb;
-        if (!load.writeback)
-            load.wb = 0;
-    } else if ((insn & 0x3f000000U) == 0x3d000000U) {
-        /* SIMD&FP load, unsigned imm12 scaled by the access size.  A vector
-         * load is the form bionic takes over for >=16-byte memcpy and for
-         * memcmp/strlen over larger ranges (LDR Q / LDP Q). */
-        unsigned scale;
-        load.vector = 1;
-        load.count = 1;
-        if (simd_size(insn, &load.size, &scale))
-            return -1;
-        load.dest_bits = load.size * 8U;
-        if (base_value(regs, load.rn, &base) ||
-            add_magnitude(base, (uint64_t)((insn >> 10) & 4095U) << scale, 0,
-                          &load.address))
-            return -1;
-    } else if ((insn & 0x3f000000U) == 0x3c000000U) {
-        /* SIMD&FP load, unscaled/pre/post index or register offset.  The S
-         * bit scales a register offset by the access size, i.e. by 16 for the
-         * 128-bit form whose size field is zero. */
-        unsigned scale;
-        load.vector = 1;
-        load.count = 1;
-        if (simd_size(insn, &load.size, &scale) ||
-            base_value(regs, load.rn, &base))
-            return -1;
-        load.dest_bits = load.size * 8U;
-        if (insn & (1U << 21)) {
-            if ((insn & 0x00000c00U) != 0x00000800U ||
-                register_offset(insn, regs, base,
-                                (insn & (1U << 12)) ? scale : 0U, &load.address))
-                return -1;
-        } else {
-            mode = (insn >> 10) & 3U;
-            if (mode == 2)
-                return -1; /* LDTR unprivileged family is not supported. */
-            load.writeback = mode != 0;
-            if (add_immediate(base, (insn >> 12) & 511U, 9, 0, &load.wb))
-                return -1;
-            load.address = mode == 1 ? base : load.wb;
-            if (!load.writeback)
-                load.wb = 0;
-        }
-    } else if ((insn & 0x3f000000U) == 0x1c000000U) {
-        /* SIMD&FP literal: opc 00/01/10 load 4/8/16 bytes, 11 is PRFM.
-         * Kept for a literal pool that happens to live on the target page. */
-        opc = insn >> 30;
-        if (opc == 3)
-            return -1;
-        load.vector = 1;
-        load.count = 1;
-        load.size = opc == 2 ? 16U : (opc == 1 ? 8U : 4U);
-        load.dest_bits = load.size * 8U;
-        load.rn = 31;
-        if (add_immediate(regs->pc, (insn >> 5) & 0x7ffffU, 19, 2, &load.address))
-            return -1;
-    } else if ((insn & 0x3e000000U) == 0x2c000000U) {
-        /* SIMD&FP pair; opc 00/01/10 stores 4/8/16-byte elements. */
-        opc = insn >> 30;
-        mode = (insn >> 23) & 3U;
-        if (!(insn & (1U << 22)) || opc == 3)
-            return -1;
-        load.vector = 1;
-        load.count = 2;
-        load.size = opc == 2 ? 16U : (opc == 1 ? 8U : 4U);
-        load.dest_bits = load.size * 8U;
-        load.rt2 = (insn >> 10) & 31U;
-        load.writeback = mode == 1 || mode == 3;
-        if (load.rt == load.rt2 || base_value(regs, load.rn, &base))
-            return -1;
-        if (add_immediate(base, (insn >> 15) & 127U, 7,
-                          load.size == 16 ? 4U : (load.size == 8 ? 3U : 2U),
-                          &load.wb))
-            return -1;
-        load.address = mode == 1 ? base : load.wb;
-        if (!load.writeback)
-            load.wb = 0;
-    } else if ((insn & 0xbf000000U) == 0x0c000000U) {
-        /* SIMD&FP multiple structures: LD1/LD2/LD3/LD4 including the
-         * post-index immediate and register forms.  The single-lane group
-         * (0x0d......) and the store forms are rejected by the helper. */
-        if (multi_structure(insn, regs, &load))
-            return -1;
-    } else {
-        return -1;
-    }
-
-    if (!load.total)
-        load.total = (uint64_t)load.size * load.count;
-    /* Even a non-writing-back load must not wrap its last accessed byte. */
-    if (!load.total || load.total - 1U > URO_U64_MAX - load.address)
-        return -1;
-    *out = load;
-    return 0;
+    return regs ? uro_decode_load(insn, regs->x, regs->sp, regs->pc, out) : -1;
 }
 
 /* --------------------------------------------------------------- stores */
@@ -684,6 +642,7 @@ int uro_decode_atomic(uint32_t insn, const struct uro_regs *regs,
     struct uro_atomic a = { 0 };
     uint64_t base;
 
+    if (!regs || !out) return -1;
     a.size = 1U << (insn >> 30);
     a.count = 1;
     a.rs = (insn >> 16) & 31U;
@@ -691,14 +650,16 @@ int uro_decode_atomic(uint32_t insn, const struct uro_regs *regs,
     a.rs2 = (a.rs + 1U) & 31U;
     a.rt2 = (a.rt + 1U) & 31U;
 
-    if ((insn & 0x3f20fc00U) == 0x08207c00U) {
-        /* CAS/CASA/CASL/CASAL, and CASP with bit 15 set. */
-        if ((insn & 0x0000fc00U) != 0x00007c00U) return -1;
+    if ((insn & 0x3fa07c00U) == 0x08a07c00U ||
+        (insn & 0xbfa07c00U) == 0x08207c00U) {
+        /* Bit 23 separates CAS from CASP. Pin it along with Rs/Rt2 fixed
+         * fields so a rejected exclusive load cannot fall through as a CAS.
+         * CAS uses acquire bit 22 and release bit 15 (not LSE's 23/22). */
         a.op = URO_ATOMIC_CAS;
         a.return_old = 1;
-        a.acquire = (insn >> 23) & 1U;
-        a.release = (insn >> 22) & 1U;
-        if ((insn >> 30) < 2U) {
+        a.acquire = (insn >> 22) & 1U;
+        a.release = (insn >> 15) & 1U;
+        if (!(insn & (1U << 23))) {
             /* CASP/CASPA/CASPL/CASPAL encode 0=W (4 bytes per half),
              * 1=X (8 bytes per half); the pair registers are consecutive. */
             unsigned enc = insn >> 30;
@@ -715,16 +676,15 @@ int uro_decode_atomic(uint32_t insn, const struct uro_regs *regs,
         /* SWP/SWPA/SWPL/SWPAL */
         a.op = URO_ATOMIC_SWP;
         a.return_old = 1;
-        a.acquire = (insn >> 23) & 1U;
+        a.acquire = a.rt != 31U && ((insn >> 23) & 1U);
         a.release = (insn >> 22) & 1U;
         a.total = a.size;
-    } else if ((insn & 0x3f200c00U) == 0x38200000U &&
-               ((insn >> 10) & 0x3fU) != 0x20U) {
+    } else if ((insn & 0x3f208c00U) == 0x38200000U) {
         /* LDADD/LDCLR/LDEOR/LDSET/LDSMAX/LDSMIN/LDUMAX/LDUMIN and the
-         * no-return ST* forms.  o3 (bit 15) selects "no result". */
+         * no-return ST* aliases (Rt == 31). Bit 15 must be zero. */
         a.op = (insn >> 12) & 7U;
-        a.return_old = !((insn >> 15) & 1U);
-        a.acquire = (insn >> 23) & 1U;
+        a.return_old = a.rt != 31U;
+        a.acquire = a.rt != 31U && ((insn >> 23) & 1U);
         a.release = (insn >> 22) & 1U;
         a.total = a.size;
     } else {

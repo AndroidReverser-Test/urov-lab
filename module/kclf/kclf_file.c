@@ -2,7 +2,7 @@
 /* Target-credential anonymous-file staging for readable /data/local/tmp
  * payloads.  No inode layout, filesystem mutation, fd installation or LSM
  * override.  Every image is created as one ordinary shmem file whose name is a
- * random "memfd:<128-bit hex>" string: that is the standard namespace
+ * random "memfd:<5..15 lowercase letters>" string: the standard namespace
  * memfd_create() uses for anonymous files, and a random suffix cannot be tied
  * to the payload, its source path or this framework.  Fixed names of system
  * singletons (jit-cache, jit-zygote-cache) are deliberately never imitated. */
@@ -24,24 +24,53 @@ int kclf_tmp_path(const char *path)
     return path && !strncmp(path, "/data/local/tmp/", 16) && path[16];
 }
 
-/* memfd_create() names an anonymous file "memfd:<name>".  A 128-bit random
- * suffix keeps the maps line inside the standard anonymous-file namespace
- * without any fixed token, and every load - including a repeated load of the
- * same payload - gets a different name.  There is no fallback to a payload
- * basename, a source path, "kclf" or a system singleton name. */
+/* shmem_file_setup does not add the prefix that memfd_create adds in EL0.
+ * Include it exactly once; all framework-owned mappings use the same format. */
 static void stage_name(char *name, int length)
 {
-    u64 a = get_random_u64();
-    u64 b = get_random_u64();
+    unsigned n = 5 + (unsigned)(get_random_u64() % 11);
+    unsigned i;
 
-    if (!a && !b) {
-        /* An all-zero draw is the only unusable RNG result; mix the monotonic
-         * clock and a stack address instead of inventing a stable name. */
-        a = kclf_now();
-        b = (u64)(unsigned long)name ^ (kclf_now() << 17);
-        if (!a && !b) b = 1;
-    }
-    kclf_scnprintf(name, length, "memfd:%016llx%016llx", (unsigned long long)a, (unsigned long long)b);
+    if (length < 22) return; /* 6 prefix + 15 letters + NUL */
+    memcpy(name, "memfd:", 6);
+    for (i = 0; i < n; i++) name[6 + i] = 'a' + (char)(get_random_u64() % 26);
+    name[6 + n] = 0;
+}
+
+/* Ordinary target-credential shmem, without fd installation or LSM override.
+ * Holes read as zero, just as fresh anonymous memory did. */
+static int create_memfd(u64 size, struct file **out)
+{
+    struct file *file;
+    char name[22];
+
+    *out = 0;
+    if (!size || size > 0x7fffffffffffffffULL) return -EINVAL;
+    if (!kclf_tmp_backing || !kclf_ks.shmem_file_setup || !kclf_ks.fput) return -EOPNOTSUPP;
+    stage_name(name, sizeof(name));
+    file = kclf_ks.shmem_file_setup(name, (loff_t)size, 0);
+    if (!file || (unsigned long)file >= (unsigned long)-4095)
+        return file ? (int)(long)file : -ENOMEM;
+    *out = file;
+    return 0;
+}
+
+/* vm_mmap's address-or-negative-errno convention. Drop the creator's file
+ * reference on both paths; a successful VMA holds its own until munmap. */
+u64 kclf_map_memfd(u64 addr, u64 size, unsigned long prot, unsigned long flags)
+{
+    struct file *file;
+    u64 mapped;
+    int rc;
+
+    if (!kclf_ks.vm_mmap) return (u64)(long)-EOPNOTSUPP;
+    if ((flags & ~0x13UL) || ((flags & 3) != 1 && (flags & 3) != 2))
+        return (u64)(long)-EINVAL; /* SHARED or PRIVATE, optionally FIXED */
+    rc = create_memfd(size, &file);
+    if (rc) return (u64)(long)rc;
+    mapped = kclf_ks.vm_mmap(file, addr, size, prot, flags, 0);
+    kclf_ks.fput(file);
+    return mapped;
 }
 
 /* Offset write through kernel_write.  A short or mispositioned write is an
@@ -92,7 +121,6 @@ int kclf_zero_file(struct file *file, u64 offset, u64 size)
 int kclf_stage_tmp_file(const char *path, const void *data, unsigned long size, struct file **out)
 {
     struct file *file;
-    char name[KCLF_PATH_MAX];
     int rc;
 
     if (!out) return -EINVAL;
@@ -100,12 +128,10 @@ int kclf_stage_tmp_file(const char *path, const void *data, unsigned long size, 
     if (!kclf_tmp_path(path) || !data || !size || size > KCLF_STAGE_MAX) return -EINVAL;
     if (!kclf_tmp_backing || !kclf_ks.shmem_file_setup || !kclf_ks.kernel_write || !kclf_ks.fput)
         return -EOPNOTSUPP;
-    stage_name(name, sizeof(name));
     /* Use the ordinary API, not shmem_kernel_file_setup/S_PRIVATE. The file
      * is created under the target credentials and vm_mmap still checks LSM. */
-    file = kclf_ks.shmem_file_setup(name, (loff_t)size, 0);
-    if (!file || (unsigned long)file >= (unsigned long)-4095)
-        return file ? (int)(long)file : -ENOMEM;
+    rc = create_memfd(size, &file);
+    if (rc) return rc;
     rc = kclf_write_file(file, 0, data, size);
     if (rc) {
         kclf_ks.fput(file);
@@ -148,7 +174,6 @@ int kclf_stage_tmp_image(const char *path, const void *data, unsigned long size,
                          const struct kclf_stage_plan *plan, struct file **out)
 {
     struct file *file;
-    char name[KCLF_PATH_MAX];
     u64 page = (u64)kclf_page_size;
     u64 after;
     unsigned i;
@@ -174,10 +199,8 @@ int kclf_stage_tmp_image(const char *path, const void *data, unsigned long size,
     if (plan->header_len && (plan->header_off >= plan->file_size ||
                              plan->header_len > plan->file_size - plan->header_off))
         return -EINVAL;
-    stage_name(name, sizeof(name));
-    file = kclf_ks.shmem_file_setup(name, (loff_t)plan->file_size, 0);
-    if (!file || (unsigned long)file >= (unsigned long)-4095)
-        return file ? (int)(long)file : -ENOMEM;
+    rc = create_memfd(plan->file_size, &file);
+    if (rc) return rc;
     for (i = 0; i < plan->nseg; i++) {
         const struct kclf_stage_segment *s = &plan->seg[i];
         /* The page prefix in front of p_offset is copied too, so the mapped

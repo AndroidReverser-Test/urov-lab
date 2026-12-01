@@ -5,6 +5,7 @@
 #include <errno.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdio.h>
 static struct test_context *ctx;
 static struct urov_client client;
 static test_target original[TEST_TARGETS];
@@ -12,6 +13,29 @@ static void *pages[TEST_TARGETS];
 static unsigned char *snapshots;
 static size_t page_size;
 static unsigned installed;
+/* Validate the actual VMAs, including Dobby's relocated original and optional
+ * near-branch forwarding page, before publishing the overlay. */
+static int memfd_code(uintptr_t address)
+{
+    char line[512], perms[5], path[256];
+    unsigned long begin, end;
+    FILE *maps = fopen("/proc/self/maps", "re");
+    if (!maps) return 0;
+    int ok = 0;
+    while (fgets(line, sizeof(line), maps)) {
+        path[0] = 0;
+        if (sscanf(line, "%lx-%lx %4s %*s %*s %*s %255[^\n]", &begin, &end, perms, path) != 4 ||
+            address < begin || address >= end) continue;
+        if (perms[0] != 'r' || perms[1] != '-' || perms[2] != 'x' ||
+            strncmp(path, "/memfd:", 7)) break;
+        size_t n = 0;
+        while (path[7 + n] >= 'a' && path[7 + n] <= 'z') n++;
+        ok = n >= 5 && n <= 15 && !strcmp(path + 7 + n, " (deleted)");
+        break;
+    }
+    fclose(maps);
+    return ok;
+}
 #define REPLACEMENT(i) static int replacement_##i(int a, int b) { \
     int result = original[i](a + 10, b * 3); \
     __atomic_store_n(&ctx->original_result[i], result, __ATOMIC_RELAXED); \
@@ -73,6 +97,11 @@ static int action(int command)
             /* The forwarding trampoline must be outside EVERY covered page. */
             intptr_t delta = (intptr_t)((int32_t)(first << 6) >> 4);
             uintptr_t destination = (uintptr_t)ctx->targets[i] + delta;
+            if (!memfd_code((uintptr_t)original[i]) ||
+                (destination != (uintptr_t)replacements[i] && !memfd_code(destination))) {
+                int rollback = unhook();
+                return rollback ? rollback : -EFAULT;
+            }
             for (unsigned j = 0; j < TEST_TARGETS; ++j) {
                 if ((destination & ~(page_size - 1)) == (uintptr_t)pages[j]) {
                     int rollback = unhook();

@@ -101,7 +101,7 @@ struct kclf_manual_image;
  *
  * A payload whose source file lives under /data/local/tmp is snapshotted once
  * and re-emitted as one anonymous shmem file whose name is a random
- * "memfd:<128-bit hex>" (never a payload basename, a source path, "kclf" or a
+ * "memfd:<5..15 lowercase letters>" (never a payload basename, source path or a
  * system singleton name such as jit-cache).  Every PT_LOAD gets its own
  * page-aligned range in that file, so the image is mapped MAP_SHARED with its
  * final permissions (r--s / r-xs / rw-s) instead of a private COW copy.  The
@@ -399,6 +399,8 @@ long kclf_map_file_code(struct file *backing, const char *path, const void *code
  * On error, nonzero @addr still owns one page after a failed unmap. */
 long kclf_map_shared_code(struct file *backing, u64 offset, u64 page, u64 *addr);
 int kclf_tmp_path(const char *path);
+/* Zero-filled memfd-named shmem; no anonymous fallback. vm_mmap return ABI. */
+u64 kclf_map_memfd(u64 addr, u64 size, unsigned long prot, unsigned long flags);
 /* Whole-snapshot staging (legacy private layout): a random anonymous file
  * holding the source bytes at their original offsets. */
 int kclf_stage_tmp_file(const char *path, const void *data, unsigned long size, struct file **out);

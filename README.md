@@ -4,7 +4,9 @@
 
 Android ARM64 用户态代码页读取覆盖实验模块，基于 UROV-Y 2.28.0，固定使用 **PAGE_AP / all-callers**。取指执行物理代码页，支持的数据读取路径由注册的影像替代；无需配置读取指令地址或调用者白名单。当前完整原理、实现流程与限制见 [1.2.5 技术博客](docs/implementation-1.2.5.zh-CN.md)，全部资料见 [文档索引](docs/README.md)。
 
-当前 UROV 版本为 **1.2.5：并发、内存与兼容诊断优化**。在 [1.2.4](docs/compatibility-audit-1.2.4.zh-CN.md) 的原生 PTL/GUP 适配上，增加每页影像锁、RX 三页缓冲、覆盖缓冲预算、可调 fork 预留、缺页映射身份复核，以及可选 KCLF。Pixel 6 / Android 16 / Linux 6.1.134 的实机验证与限制见 [1.2.5 审计](docs/compatibility-audit-1.2.5.zh-CN.md)。`Dobby/` 保持原样，集成流程见 [INTEGRATION.md](docs/INTEGRATION.md)。
+当前 UROV 版本为 **1.2.5：并发、内存与兼容诊断优化**。在 [1.2.4](docs/compatibility-audit-1.2.4.zh-CN.md) 的原生 PTL/GUP 适配上，增加每页影像锁、RX 三页缓冲、覆盖缓冲预算、可调 fork 预留、缺页映射身份复核，以及可选 KCLF。Pixel 6 / Android 16 / Linux 6.1.134 的实机验证与限制见 [1.2.5 审计](docs/compatibility-audit-1.2.5.zh-CN.md)。集成流程见 [INTEGRATION.md](docs/INTEGRATION.md)，后续 Dobby/KCLF 的 memfd 分配、失败传播与 TLS 改动见 [映射生命周期](docs/mapping-lifecycle.zh-CN.md)。
+
+**2026-12-01 源码更新：统一 GPR/FPSIMD 读取模拟。** 新增 LD1–LD4 全 lane、LD1R–LD4R、LDTR、RCpc2/3 和 TBI 数据指针覆盖；内部描述符由 104 B 缩至 48 B。原生 CPU 与真实 KPM 路径各通过 37,602 次矩阵比较、12 次 literal 比较，另有 96 组 libc 场景；解码微基准耗时减少约 20.1%（非端到端加速比）。当前设备不支持的 132 个 RCpc2/3 fixture 明确跳过。框架分析、覆盖边界、实测和本地构建见 [重构记录](docs/load-emulation-refactor-2026-12-01.zh-CN.md)。版本与 ABI 保持 1.2.5/v1，既有 Release 附件未更新。
 
 **2026-11-29 源码更新：内置 KCLF 已从 1.5.7 同步至 1.6.5。** 模块版本与用户态 ABI 保持 1.2.5/v1，新增加载器能力、集成差异和本次验证见 [迁移记录](docs/KCLF-1.6.5-MIGRATION.zh-CN.md)。本次产物见 [Release v1.2.5-kclf1.6.5](https://github.com/AndroidReverser-Test/urov-lab/releases/tag/v1.2.5-kclf1.6.5)；历史 Release v1.2.5 附件保持旧加载器。
 

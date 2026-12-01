@@ -7,6 +7,26 @@ $out = Join-Path $root 'out/tests'
 New-Item -ItemType Directory -Force -Path $out | Out-Null
 $flags = @('--target=aarch64-linux-android26','-std=gnu11','-O2','-Wall','-Wextra','-Werror',
     '-Wl,-z,max-page-size=16384','-Wl,-z,common-page-size=4096')
+& $clang @flags (Join-Path $PSScriptRoot 'load_test.c') (Join-Path $root 'module/decode.c') `
+    -o (Join-Path $out 'load-test')
+if ($LASTEXITCODE -ne 0) { throw 'Unified load model build failed' }
+& python (Join-Path $PSScriptRoot 'load_matrix.py') $out
+if ($LASTEXITCODE -ne 0) { throw 'Load matrix generation failed' }
+# Only fixtures require newer ISA features. The runner probes SIGILL and the
+# production decoder/driver remain compiled for the baseline Android ISA.
+& $clang --target=aarch64-linux-android26 '-march=armv8.9-a+rcpc3' `
+    -c (Join-Path $out 'load_matrix.S') -o (Join-Path $out 'load_matrix.o')
+if ($LASTEXITCODE -ne 0) { throw 'Load matrix assembly failed' }
+& $clang @flags ('-I' + $out) ('-I' + (Join-Path $root 'api/include')) `
+    (Join-Path $PSScriptRoot 'load_device.c') (Join-Path $PSScriptRoot 'load_native.S') `
+    (Join-Path $out 'load_matrix.o') (Join-Path $root 'module/decode.c') `
+    (Join-Path $root 'api/src/urov.c') -o (Join-Path $out 'load-device')
+if ($LASTEXITCODE -ne 0) { throw 'Native load differential build failed' }
+& (Join-Path (Split-Path $clang) 'clang++.exe') --target=aarch64-linux-android26 `
+    -std=c++17 -O2 -Wall -Wextra -Werror -UNDEBUG -static-libstdc++ `
+    '-Wl,-z,max-page-size=16384' '-Wl,-z,common-page-size=4096' `
+    (Join-Path $PSScriptRoot 'memfd_test.cpp') -o (Join-Path $out 'memfd-test')
+if ($LASTEXITCODE -ne 0) { throw 'Dobby memfd regression build failed' }
 & $clang @flags -pthread (Join-Path $PSScriptRoot 'optimization_test.c') -o (Join-Path $out 'optimization-test')
 if ($LASTEXITCODE -ne 0) { throw 'Buffer budget, mapping identity and page lock regression build failed' }
 & $clang @flags (Join-Path $PSScriptRoot 'pt_leaf_test.c') -o (Join-Path $out 'pt-leaf-test')

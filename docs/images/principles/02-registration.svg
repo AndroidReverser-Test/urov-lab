@@ -1,0 +1,70 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1440" height="818" viewBox="0 0 1440 818" role="img" aria-label="注册：先准备数据，再安装陷阱">
+<title>注册：先准备数据，再安装陷阱</title><desc>每个主会话页面默认拥有 snapshot、image 和 spare 三份页缓冲。</desc>
+<defs><marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#607c89"/></marker></defs>
+<style>text{font-family:"Microsoft YaHei","Noto Sans CJK SC",sans-serif} .mono{font-family:Consolas,"Microsoft YaHei",monospace}</style>
+<rect x="0" y="0" width="1440" height="818" rx="0" fill="#f5f7f6" stroke="none" stroke-width="2"/>
+<rect x="54" y="46" width="58" height="48" rx="12" fill="#087f8c" stroke="none" stroke-width="2"/>
+<text x="83" y="79" font-size="25" fill="white" font-weight="700" text-anchor="middle">02</text>
+<text x="132" y="81" font-size="34" fill="#17324b" font-weight="700" text-anchor="start">注册：先准备数据，再安装陷阱</text>
+<text x="56" y="124" font-size="22" fill="#526676" font-weight="400" text-anchor="start">每个主会话页面默认拥有 snapshot、image 和 spare 三份页缓冲。</text>
+<rect x="56" y="165" width="404" height="227" rx="18" fill="white" stroke="#cbd8dd" stroke-width="2"/>
+<rect x="76" y="188" width="5" height="30" rx="2" fill="#17324b" stroke="none" stroke-width="2"/>
+<text x="96" y="213" font-size="27" fill="#17324b" font-weight="700" text-anchor="start">① snapshot：基准副本</text>
+<text x="81" y="256" font-size="23" fill="#526676" font-weight="400" text-anchor="start">从真实代码页复制</text>
+<text x="81" y="292" font-size="23" fill="#526676" font-weight="400" text-anchor="start">保留原生指令和窗口外字节</text>
+<rect x="518" y="165" width="404" height="227" rx="18" fill="white" stroke="#cbd8dd" stroke-width="2"/>
+<rect x="538" y="188" width="5" height="30" rx="2" fill="#087f8c" stroke="none" stroke-width="2"/>
+<text x="558" y="213" font-size="27" fill="#087f8c" font-weight="700" text-anchor="start">② image：读取影像</text>
+<text x="543" y="256" font-size="23" fill="#526676" font-weight="400" text-anchor="start">复制 snapshot</text>
+<text x="543" y="292" font-size="23" fill="#526676" font-weight="400" text-anchor="start">再覆盖调用者指定的窗口</text>
+<rect x="980" y="165" width="404" height="227" rx="18" fill="white" stroke="#cbd8dd" stroke-width="2"/>
+<rect x="1000" y="188" width="5" height="30" rx="2" fill="#b86716" stroke="none" stroke-width="2"/>
+<text x="1020" y="213" font-size="27" fill="#b86716" font-weight="700" text-anchor="start">③ spare：准备区</text>
+<text x="1005" y="256" font-size="23" fill="#526676" font-weight="400" text-anchor="start">留给下一次 SET_PAGE</text>
+<text x="1005" y="292" font-size="23" fill="#526676" font-weight="400" text-anchor="start">当前不作为新影像公开</text>
+<polyline points="460,277 518,277" fill="none" stroke="#607c89" stroke-width="3" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<rect x="81" y="326" width="44" height="34" rx="5" fill="#d7e4e7" stroke="none" stroke-width="2"/>
+<rect x="131" y="326" width="44" height="34" rx="5" fill="#d7e4e7" stroke="none" stroke-width="2"/>
+<rect x="181" y="326" width="44" height="34" rx="5" fill="#17324b" stroke="none" stroke-width="2"/>
+<rect x="231" y="326" width="44" height="34" rx="5" fill="#17324b" stroke="none" stroke-width="2"/>
+<rect x="281" y="326" width="44" height="34" rx="5" fill="#d7e4e7" stroke="none" stroke-width="2"/>
+<rect x="331" y="326" width="44" height="34" rx="5" fill="#d7e4e7" stroke="none" stroke-width="2"/>
+<rect x="381" y="326" width="44" height="34" rx="5" fill="#d7e4e7" stroke="none" stroke-width="2"/>
+<rect x="543" y="326" width="44" height="34" rx="5" fill="#d7e4e7" stroke="none" stroke-width="2"/>
+<rect x="593" y="326" width="44" height="34" rx="5" fill="#d7e4e7" stroke="none" stroke-width="2"/>
+<rect x="643" y="326" width="44" height="34" rx="5" fill="#b86716" stroke="none" stroke-width="2"/>
+<rect x="693" y="326" width="44" height="34" rx="5" fill="#b86716" stroke="none" stroke-width="2"/>
+<rect x="743" y="326" width="44" height="34" rx="5" fill="#d7e4e7" stroke="none" stroke-width="2"/>
+<rect x="793" y="326" width="44" height="34" rx="5" fill="#d7e4e7" stroke="none" stroke-width="2"/>
+<rect x="843" y="326" width="44" height="34" rx="5" fill="#d7e4e7" stroke="none" stroke-width="2"/>
+<rect x="1005" y="326" width="44" height="34" rx="5" fill="#d7e4e7" stroke="none" stroke-width="2"/>
+<rect x="1055" y="326" width="44" height="34" rx="5" fill="#d7e4e7" stroke="none" stroke-width="2"/>
+<rect x="1105" y="326" width="44" height="34" rx="5" fill="#cbd8dd" stroke="none" stroke-width="2"/>
+<rect x="1155" y="326" width="44" height="34" rx="5" fill="#cbd8dd" stroke="none" stroke-width="2"/>
+<rect x="1205" y="326" width="44" height="34" rx="5" fill="#d7e4e7" stroke="none" stroke-width="2"/>
+<rect x="1255" y="326" width="44" height="34" rx="5" fill="#d7e4e7" stroke="none" stroke-width="2"/>
+<rect x="1305" y="326" width="44" height="34" rx="5" fill="#d7e4e7" stroke="none" stroke-width="2"/>
+<text x="56" y="452" font-size="25" fill="#17324b" font-weight="700" text-anchor="start">安装时序</text>
+<rect x="56" y="491" width="308" height="145" rx="18" fill="white" stroke="#cbd8dd" stroke-width="2"/>
+<rect x="76" y="514" width="5" height="30" rx="2" fill="#17324b" stroke="none" stroke-width="2"/>
+<text x="96" y="539" font-size="27" fill="#17324b" font-weight="700" text-anchor="start">准备会话</text>
+<text x="81" y="582" font-size="23" fill="#526676" font-weight="400" text-anchor="start">影像与映射身份就绪</text>
+<polyline points="364,561 396,561" fill="none" stroke="#607c89" stroke-width="3" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<rect x="396" y="491" width="308" height="145" rx="18" fill="white" stroke="#cbd8dd" stroke-width="2"/>
+<rect x="416" y="514" width="5" height="30" rx="2" fill="#17324b" stroke="none" stroke-width="2"/>
+<text x="436" y="539" font-size="27" fill="#17324b" font-weight="700" text-anchor="start">暂停替代值</text>
+<text x="421" y="582" font-size="23" fill="#526676" font-weight="400" text-anchor="start">g_suspend = 1</text>
+<polyline points="704,561 736,561" fill="none" stroke="#607c89" stroke-width="3" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<rect x="736" y="491" width="308" height="145" rx="18" fill="white" stroke="#cbd8dd" stroke-width="2"/>
+<rect x="756" y="514" width="5" height="30" rx="2" fill="#17324b" stroke="none" stroke-width="2"/>
+<text x="776" y="539" font-size="27" fill="#17324b" font-weight="700" text-anchor="start">逐页设置陷阱</text>
+<text x="761" y="582" font-size="23" fill="#526676" font-weight="400" text-anchor="start">修改 PTE 并刷新 TLB</text>
+<polyline points="1044,561 1076,561" fill="none" stroke="#607c89" stroke-width="3" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<rect x="1076" y="491" width="308" height="145" rx="18" fill="white" stroke="#cbd8dd" stroke-width="2"/>
+<rect x="1096" y="514" width="5" height="30" rx="2" fill="#087f8c" stroke="none" stroke-width="2"/>
+<text x="1116" y="539" font-size="27" fill="#087f8c" font-weight="700" text-anchor="start">开放替代值</text>
+<text x="1101" y="582" font-size="23" fill="#526676" font-weight="400" text-anchor="start">g_suspend = 0</text>
+<text x="56" y="681" font-size="24" fill="#526676" font-weight="400" text-anchor="start">中间阶段发生受管读取：使用 snapshot。全部安装成功后：使用 image。</text>
+<rect x="56" y="720" width="1328" height="64" rx="12" fill="#e8f0ef" stroke="none" stroke-width="2"/>
+<text x="80" y="761" font-size="23" fill="#087f8c" font-weight="600" text-anchor="start">先有能够处理异常的状态，再让硬件产生异常；安装失败时恢复已经修改的权限。</text>
+</svg>

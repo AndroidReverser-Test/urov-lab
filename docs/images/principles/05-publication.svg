@@ -1,0 +1,44 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1440" height="798" viewBox="0 0 1440 798" role="img" aria-label="更新影像：发布与复用分成两步">
+<title>更新影像：发布与复用分成两步</title><desc>短锁保护内容切换；读者计数决定旧缓冲区什么时候可以再次使用。</desc>
+<defs><marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#607c89"/></marker></defs>
+<style>text{font-family:"Microsoft YaHei","Noto Sans CJK SC",sans-serif} .mono{font-family:Consolas,"Microsoft YaHei",monospace}</style>
+<rect x="0" y="0" width="1440" height="798" rx="0" fill="#f5f7f6" stroke="none" stroke-width="2"/>
+<rect x="54" y="46" width="58" height="48" rx="12" fill="#087f8c" stroke="none" stroke-width="2"/>
+<text x="83" y="79" font-size="25" fill="white" font-weight="700" text-anchor="middle">05</text>
+<text x="132" y="81" font-size="34" fill="#17324b" font-weight="700" text-anchor="start">更新影像：发布与复用分成两步</text>
+<text x="56" y="124" font-size="22" fill="#526676" font-weight="400" text-anchor="start">短锁保护内容切换；读者计数决定旧缓冲区什么时候可以再次使用。</text>
+<rect x="56" y="168" width="844" height="104" rx="18" fill="white" stroke="#cbd8dd" stroke-width="2"/>
+<rect x="76" y="191" width="5" height="30" rx="2" fill="#17324b" stroke="none" stroke-width="2"/>
+<text x="96" y="216" font-size="27" fill="#17324b" font-weight="700" text-anchor="start">1  准备新窗口</text>
+<text x="82" y="252" font-size="21" fill="#526676" font-weight="400" text-anchor="start">把调用者字节复制到 spare；此时读者仍使用原 image。</text>
+<polyline points="95,272 95,294" fill="none" stroke="#607c89" stroke-width="3" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<rect x="56" y="294" width="844" height="104" rx="18" fill="white" stroke="#cbd8dd" stroke-width="2"/>
+<rect x="76" y="317" width="5" height="30" rx="2" fill="#087f8c" stroke="none" stroke-width="2"/>
+<text x="96" y="342" font-size="27" fill="#087f8c" font-weight="700" text-anchor="start">2  发布新 image</text>
+<text x="82" y="378" font-size="21" fill="#526676" font-weight="400" text-anchor="start">短锁内补齐窗口外字节，image 指向准备好的缓冲区。</text>
+<polyline points="95,398 95,420" fill="none" stroke="#607c89" stroke-width="3" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<rect x="56" y="420" width="844" height="104" rx="18" fill="white" stroke="#cbd8dd" stroke-width="2"/>
+<rect x="76" y="443" width="5" height="30" rx="2" fill="#17324b" stroke="none" stroke-width="2"/>
+<text x="96" y="468" font-size="27" fill="#17324b" font-weight="700" text-anchor="start">3  切换读者批次</text>
+<text x="82" y="504" font-size="21" fill="#526676" font-weight="400" text-anchor="start">新读者进入新批次，等待旧批次计数归零。</text>
+<polyline points="95,524 95,546" fill="none" stroke="#607c89" stroke-width="3" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<rect x="56" y="546" width="844" height="104" rx="18" fill="white" stroke="#cbd8dd" stroke-width="2"/>
+<rect x="76" y="569" width="5" height="30" rx="2" fill="#087f8c" stroke="none" stroke-width="2"/>
+<text x="96" y="594" font-size="27" fill="#087f8c" font-weight="700" text-anchor="start">4  复用旧缓冲区</text>
+<text x="82" y="630" font-size="21" fill="#526676" font-weight="400" text-anchor="start">把暂存的旧 image 设为下一次 spare。</text>
+<rect x="954" y="168" width="430" height="178" rx="18" fill="white" stroke="#cbd8dd" stroke-width="2"/>
+<rect x="974" y="191" width="5" height="30" rx="2" fill="#087f8c" stroke="none" stroke-width="2"/>
+<text x="994" y="216" font-size="27" fill="#087f8c" font-weight="700" text-anchor="start">短锁：避免内容交叉</text>
+<text x="979" y="259" font-size="23" fill="#526676" font-weight="400" text-anchor="start">读取拷贝和指针发布互斥</text>
+<text x="979" y="295" font-size="23" fill="#526676" font-weight="400" text-anchor="start">锁内不做用户访问或分配</text>
+<rect x="954" y="387" width="430" height="265" rx="18" fill="white" stroke="#cbd8dd" stroke-width="2"/>
+<rect x="974" y="410" width="5" height="30" rx="2" fill="#b86716" stroke="none" stroke-width="2"/>
+<text x="994" y="435" font-size="27" fill="#b86716" font-weight="700" text-anchor="start">读者计数：保护存活时间</text>
+<text x="979" y="478" font-size="23" fill="#526676" font-weight="400" text-anchor="start">旧批次：允许已进入者完成</text>
+<text x="979" y="514" font-size="23" fill="#526676" font-weight="400" text-anchor="start">新批次：继续接收新读者</text>
+<text x="979" y="550" font-size="23" fill="#526676" font-weight="400" text-anchor="start"></text>
+<text x="979" y="586" font-size="23" fill="#526676" font-weight="400" text-anchor="start">旧批次归零之前</text>
+<text x="979" y="622" font-size="23" fill="#526676" font-weight="400" text-anchor="start">旧 image 不得重新写入</text>
+<rect x="56" y="700" width="1328" height="64" rx="12" fill="#e8f0ef" stroke="none" stroke-width="2"/>
+<text x="80" y="741" font-size="23" fill="#087f8c" font-weight="600" text-anchor="start">不是“交换后立即重写旧页”：旧影像要经过读者排空，才能成为下一次更新的准备区。</text>
+</svg>

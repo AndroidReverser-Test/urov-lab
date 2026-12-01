@@ -46,7 +46,6 @@
 #define KM_MAP_SHARED 0x01
 #define KM_MAP_PRIVATE 0x02
 #define KM_MAP_FIXED 0x10
-#define KM_MAP_ANONYMOUS 0x20
 
 struct kclf_manual_image {
     int state;
@@ -785,7 +784,7 @@ static int prepare_tls_runtime(struct km_context *c)
      * pass. Its mapping is owned by the image before any fallible
      * copy/protection. */
     length = (KT_SIZE + (u64)c->ntls * 16 + tls->filesz + page - 1) & ~(page - 1);
-    base = kclf_ks.vm_mmap(0, 0, length, 3, 0x22, 0);
+    base = kclf_map_memfd(0, length, KM_PROT_READ | KM_PROT_WRITE, KM_MAP_PRIVATE);
     if (!base || base >= (u64)-4095) return base ? (int)(long)base : -ENOMEM;
     m->tls_map = base;
     m->tls_length = length;
@@ -910,7 +909,7 @@ out:
 static u64 file_backed_length(const struct km_context *c, const struct ke_phdr *p, u64 page)
 {
     u64 foff, end, limit;
-    if (!p->filesz) return 0; /* pure .bss segment: anonymous pages only */
+    if (!p->filesz) return 0; /* pure .bss segment: zero-filled memfd only */
     foff = p->offset & ~(page - 1);
     end = (p->offset + p->filesz + page - 1) & ~(page - 1);
     limit = (c->file_size + page - 1) & ~(page - 1);
@@ -920,10 +919,10 @@ static u64 file_backed_length(const struct km_context *c, const struct ke_phdr *
 
 static long map_fixed(u64 want, struct file *file, u64 len, int prot, u64 offset, int shared)
 {
-    unsigned long flags = (shared ? KM_MAP_SHARED : KM_MAP_PRIVATE) | KM_MAP_FIXED |
-                          (file ? 0 : KM_MAP_ANONYMOUS);
+    unsigned long flags = (shared ? KM_MAP_SHARED : KM_MAP_PRIVATE) | KM_MAP_FIXED;
     u64 got;
-    got = kclf_ks.vm_mmap(file, want, len, (unsigned long)prot, flags, offset);
+    got = file ? kclf_ks.vm_mmap(file, want, len, (unsigned long)prot, flags, offset)
+               : kclf_map_memfd(want, len, (unsigned long)prot, flags);
     if (!got || got >= (u64)-4095) return got ? (long)got : -ENOMEM;
     return got == want ? 0 : -EINVAL;
 }
@@ -1090,12 +1089,11 @@ static int map_reserve(struct km_context *c, u64 *base_out, u64 *length_out, u64
     u64 page = (u64)kclf_page_size;
     u64 base, length, bias, pad;
 
-    /* A random pad in front of the image keeps the ELF header away from the
-     * start of the first file-backed VMA: the mapping before it is plain
-     * anonymous RW, which every process already has. */
+    /* The pad and unused image holes are backed by a separate zero-filled
+     * memfd; replacing PT_LOAD ranges preserves ownership of the reservation. */
     pad = (u64)(1 + (int)(get_random_u64() % 8)) * page;
     length = o->high - o->low + o->alignment + pad;
-    base = kclf_ks.vm_mmap(0, 0, length, 0, 0x22, 0);
+    base = kclf_map_memfd(0, length, 0, KM_MAP_PRIVATE);
     if (!base || base >= (u64)-4095) return base ? (int)(long)base : -ENOMEM;
     /* Record ownership before any fallible write, so rollback cannot leak it. */
     m->map = base;
@@ -1180,7 +1178,7 @@ static int map_segment(struct km_context *c, u64 bias, unsigned index, unsigned 
     }
     /* The page that holds the end of the file data also carries the following
      * file bytes, which are not part of this segment's initial value, and
-     * anonymous pages only cover whole pages.  Zero the whole [filesz, memsz)
+     * zero-filled memfd pages only cover whole pages. Zero the whole [filesz, memsz)
      * range explicitly; a read-only segment is written through FOLL_FORCE
      * because the mapping is not writable. */
     for (u64 done = 0; done < p->memsz - p->filesz;) {
@@ -1397,14 +1395,8 @@ static int protect_image(struct km_context *c)
         c->r->relro[c->r->relro_count][1] = end - first;
         c->r->relro_count++;
     }
-    /*
-     * The randomized pad in front of the image stays a plain anonymous RW
-     * range.  It is deliberately NOT given the first segment's protection:
-     * that would turn it into an anonymous executable VMA, the exact maps
-     * signature this backend must not produce.  Anonymous RW is what every
-     * app already has (heap, JIT data, allocator), and the ELF header page
-     * itself is scrubbed by default.
-     */
+    /* The leading pad becomes RW on its own memfd. Image holes and trailing
+     * alignment slack retain PROT_NONE; neither becomes executable. */
     {
         u64 img = (o->bias + o->low) & ~(page - 1);
         if (img > m->map) {

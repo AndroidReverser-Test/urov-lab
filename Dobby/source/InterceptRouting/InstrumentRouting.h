@@ -30,6 +30,10 @@ struct InstrumentRouting : InterceptRouting {
     __FUNC_CALL_TRACE__();
 
     GenerateInstrumentClosureTrampoline();
+    if (!instrument_tramp) {
+      error = 1;
+      return;
+    }
 
     GenerateTrampoline();
 

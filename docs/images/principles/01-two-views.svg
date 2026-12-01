@@ -1,0 +1,41 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1440" height="690" viewBox="0 0 1440 690" role="img" aria-label="一个地址，两种访问结果">
+<title>一个地址，两种访问结果</title><desc>分流发生在访问方式上：取指沿真实映射，数据读取进入软件处理。</desc>
+<defs><marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#607c89"/></marker></defs>
+<style>text{font-family:"Microsoft YaHei","Noto Sans CJK SC",sans-serif} .mono{font-family:Consolas,"Microsoft YaHei",monospace}</style>
+<rect x="0" y="0" width="1440" height="690" rx="0" fill="#f5f7f6" stroke="none" stroke-width="2"/>
+<rect x="54" y="46" width="58" height="48" rx="12" fill="#087f8c" stroke="none" stroke-width="2"/>
+<text x="83" y="79" font-size="25" fill="white" font-weight="700" text-anchor="middle">01</text>
+<text x="132" y="81" font-size="34" fill="#17324b" font-weight="700" text-anchor="start">一个地址，两种访问结果</text>
+<text x="56" y="124" font-size="22" fill="#526676" font-weight="400" text-anchor="start">分流发生在访问方式上：取指沿真实映射，数据读取进入软件处理。</text>
+<rect x="56" y="270" width="325" height="158" rx="18" fill="white" stroke="#cbd8dd" stroke-width="2"/>
+<rect x="76" y="293" width="5" height="30" rx="2" fill="#17324b" stroke="none" stroke-width="2"/>
+<text x="96" y="318" font-size="27" fill="#17324b" font-weight="700" text-anchor="start">同一虚拟地址</text>
+<text x="81" y="361" font-size="23" fill="#526676" font-weight="400" text-anchor="start">指向应用代码页</text>
+<text x="81" y="397" font-size="23" fill="#526676" font-weight="400" text-anchor="start">例如某个函数的入口</text>
+<rect x="490" y="170" width="365" height="152" rx="18" fill="white" stroke="#cbd8dd" stroke-width="2"/>
+<rect x="510" y="193" width="5" height="30" rx="2" fill="#087f8c" stroke="none" stroke-width="2"/>
+<text x="530" y="218" font-size="27" fill="#087f8c" font-weight="700" text-anchor="start">CPU 取指</text>
+<text x="515" y="261" font-size="23" fill="#526676" font-weight="400" text-anchor="start">保留原物理页映射</text>
+<text x="515" y="297" font-size="23" fill="#526676" font-weight="400" text-anchor="start">保留用户执行许可</text>
+<rect x="964" y="170" width="420" height="152" rx="18" fill="white" stroke="#cbd8dd" stroke-width="2"/>
+<rect x="984" y="193" width="5" height="30" rx="2" fill="#087f8c" stroke="none" stroke-width="2"/>
+<text x="1004" y="218" font-size="27" fill="#087f8c" font-weight="700" text-anchor="start">执行真实代码</text>
+<text x="989" y="261" font-size="23" fill="#526676" font-weight="400" text-anchor="start">处理器执行当前内存中的指令</text>
+<text x="989" y="297" font-size="23" fill="#526676" font-weight="400" text-anchor="start">函数行为由真实代码决定</text>
+<rect x="490" y="398" width="365" height="152" rx="18" fill="white" stroke="#cbd8dd" stroke-width="2"/>
+<rect x="510" y="421" width="5" height="30" rx="2" fill="#b86716" stroke="none" stroke-width="2"/>
+<text x="530" y="446" font-size="27" fill="#b86716" font-weight="700" text-anchor="start">CPU 数据读取</text>
+<text x="515" y="489" font-size="23" fill="#526676" font-weight="400" text-anchor="start">页权限检查不通过</text>
+<text x="515" y="525" font-size="23" fill="#526676" font-weight="400" text-anchor="start">进入内核异常处理</text>
+<rect x="964" y="398" width="420" height="152" rx="18" fill="white" stroke="#cbd8dd" stroke-width="2"/>
+<rect x="984" y="421" width="5" height="30" rx="2" fill="#b86716" stroke="none" stroke-width="2"/>
+<text x="1004" y="446" font-size="27" fill="#b86716" font-weight="700" text-anchor="start">交付读取影像</text>
+<text x="989" y="489" font-size="23" fill="#526676" font-weight="400" text-anchor="start">从内核 image 取得字节</text>
+<text x="989" y="525" font-size="23" fill="#526676" font-weight="400" text-anchor="start">写入读取指令的目标寄存器</text>
+<polyline points="381,349 429,349 429,246 490,246" fill="none" stroke="#607c89" stroke-width="3" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<polyline points="429,349 429,474 490,474" fill="none" stroke="#607c89" stroke-width="3" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<polyline points="855,246 964,246" fill="none" stroke="#607c89" stroke-width="3" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<polyline points="855,474 964,474" fill="none" stroke="#607c89" stroke-width="3" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<rect x="56" y="592" width="1328" height="64" rx="12" fill="#e8f0ef" stroke="none" stroke-width="2"/>
+<text x="80" y="633" font-size="23" fill="#087f8c" font-weight="600" text-anchor="start">image 没有替换原代码页；替代内容由异常处理或相应的内核代读路径交付。</text>
+</svg>

@@ -56,6 +56,8 @@ struct InterceptRouting {
 
   virtual void Active() {
     __FUNC_CALL_TRACE__();
+    if (error)
+      return;
     auto ret = DobbyCodePatch((void *)entry->addr, (uint8_t *)trampoline_addr(), trampoline_size());
     error |= (ret != 0);
   }

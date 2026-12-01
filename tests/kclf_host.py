@@ -43,10 +43,38 @@ def main():
             "        assert(!(kclf_trace_mask & (1ULL << (kver >= VERSION(6,16,0) ? 4 : 3))));",
             "        assert((kclf_trace_mask & ((1ULL << 4) | (1ULL << 5))) == ((1ULL << 4) | (1ULL << 5)));")
         compat.write_text(text)
+        # UROV owns a stricter memfd naming/allocation contract than 1.6.5.
+        backing = staged / "test/test_file_backing.py"
+        text = backing.read_text()
+        text = replace_once(text, "static u64 kclf_now(void)", "static __attribute__((unused)) u64 kclf_now(void)")
+        text = replace_once(text,
+            'if (strncmp(name, "memfd:", 6) || strlen(name) != 38) return 0;\n'
+            '    for (i = 6; i < 38; i++) if (!isxdigit((unsigned char)name[i])) return 0;',
+            'size_t n = strlen(name);\n'
+            '    if (strncmp(name, "memfd:", 6) || n < 11 || n > 21) return 0;\n'
+            "    for (i = 6; i < n; i++) if (name[i] < 'a' || name[i] > 'z') return 0;")
+        # Lowercase random strings may coincidentally contain these tokens.
+        text = replace_once(text,
+            'assert(!strstr(f->name, "payload") && !strstr(f->name, "kclf") && !strstr(f->name, "tmp"));',
+            'assert(strncmp(f->name, "memfd:", 6) == 0);')
+        backing.write_text(text)
+        tls = staged / "test/tls/prepare.py"
+        text = tls.read_text()
+        text = replace_once(text,
+            'static u64 map(int fd, u64 addr, u64 size, int prot, int flags, int offset) {\n'
+            '    assert(!fd && !addr && prot == 3 && flags == 0x22 && !offset && size <= sizeof(memory));',
+            '#define KM_PROT_READ 1\n#define KM_PROT_WRITE 2\n#define KM_MAP_PRIVATE 2\n'
+            'static u64 kclf_map_memfd(u64 addr, u64 size, unsigned long prot, unsigned long flags) {\n'
+            '    assert(!addr && prot == 3 && flags == 2 && size <= sizeof(memory));')
+        # Keep the unused member initializer valid in the upstream harness.
+        text = replace_once(text, '= {map,', '= {0,')
+        tls.write_text(text)
         print("Testing embedded sources with upstream suites; compatibility harness adapts profile reset and TIF mask.", flush=True)
         subprocess.run([sys.executable, str(staged / "test/run_host_tests.py")],
                        check=True, env=environment)
         subprocess.run([sys.executable, str(root / "tests/kclf_embedded_test.py")],
+                       check=True, env=environment)
+        subprocess.run([sys.executable, str(root / "tests/kclf_memfd_test.py")],
                        check=True, env=environment)
 
 

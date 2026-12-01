@@ -16,6 +16,8 @@
 #include <pgtable.h>
 
 #include "emulate.h"
+#include "load_exec.h"
+#include "load_address.h"
 #include "abi.h"
 #include "backend.h"
 #include "compat.h"
@@ -511,6 +513,38 @@ static uint64_t uz_task_tgid(void)
 static int uz_user_range(uint64_t addr, uint64_t bytes)
 {
     return addr >= g_page_size && addr < g_user_limit && bytes <= g_user_limit - addr;
+}
+
+/* Most reads are untagged and need no system-register access. Inspect the
+ * current task/CPU's translation and tag-check configuration only for TBI. */
+static int uz_data_range(uint64_t addr, uint64_t bytes, uint64_t *out)
+{
+    uint64_t tcr = 0, sctlr = 0;
+    if (addr >> 56) {
+        __asm__ volatile("mrs %0, tcr_el1" : "=r"(tcr));
+        __asm__ volatile("mrs %0, sctlr_el1" : "=r"(sctlr));
+    }
+    return uro_load_address(addr, bytes, g_page_size, g_user_limit, tcr, sctlr, out);
+}
+
+static int uz_load_alignment(const struct uro_load *load)
+{
+    uint64_t mmfr2, sctlr;
+    if (!load->acquire || load->excl || !(load->address & (load->total - 1U))) return 0;
+    __asm__ volatile("mrs %0, id_aa64mmfr2_el1" : "=r"(mmfr2));
+    __asm__ volatile("mrs %0, sctlr_el1" : "=r"(sctlr));
+    return uro_load_ordered_plan_aligned(load, mmfr2, sctlr) ? 0 : -1;
+}
+
+static int uz_load_feature(const struct uro_load *load)
+{
+    uint64_t isar1 = 0, mmfr1 = 0;
+    if (!load->feature) return 0;
+    if (load->feature == URO_LOAD_LOR)
+        __asm__ volatile("mrs %0, id_aa64mmfr1_el1" : "=r"(mmfr1));
+    else
+        __asm__ volatile("mrs %0, id_aa64isar1_el1" : "=r"(isar1));
+    return uro_load_feature_supported(load, isar1, mmfr1) ? 0 : -1;
 }
 
 static uint64_t mm_pgd(void *mm)
@@ -1147,6 +1181,8 @@ static int read_range(void *mm, uint64_t address, unsigned total, int allow_fake
     uint64_t done = 0;
     int covered = 0;
 
+    if (uz_data_range(address, total, &address)) { *bad = address; return -5; }
+
     while (done < total) {
         uint64_t cur = address + done;
         uint64_t off = cur - page_base(cur);
@@ -1539,42 +1575,6 @@ static int ap_shadow_rearm(void *mm, uint64_t page, uint64_t file, uint64_t pgof
 
 /* ------------------------------------------------------------ emulation core */
 
-/* XPACLRI is a NOP on CPUs without pointer authentication. Strip only the
- * comparison value; user x30 and the saved frame are never changed. */
-
-/* Commit a decoded GPR load whose source bytes are already in `bytes`. */
-static void uz_commit(struct uro_regs *m, const struct uro_load *d, const uint8_t *bytes)
-{
-    uint64_t values[2] = { 0, 0 };
-    unsigned element, byte;
-
-    for (element = 0; element < d->count; ++element) {
-        uint64_t value = 0;
-        for (byte = 0; byte < d->size; ++byte)
-            value |= (uint64_t)bytes[element * d->size + byte] << (byte * 8U);
-        if (d->sign_extend && d->size < 8U &&
-            (value & (UINT64_C(1) << (d->size * 8U - 1U))))
-            value |= (~UINT64_C(0)) << (d->size * 8U);
-        if (d->dest_bits == 32) value &= UINT64_C(0xffffffff);
-        values[element] = value;
-    }
-    if (d->rt != 31U) m->x[d->rt] = values[0];
-    if (d->count == 2U && d->rt2 != 31U) m->x[d->rt2] = values[1];
-    if (d->writeback) {
-        if (d->rn == 31U) m->sp = d->wb;
-        else m->x[d->rn] = d->wb;
-    }
-    m->pc += 4U;
-}
-
-static void commit_model(struct pt_regs *regs, const struct uro_regs *model)
-{
-    int i;
-    for (i = 0; i < 31; ++i) regs->regs[i] = model->x[i];
-    regs->sp = model->sp;
-    regs->pc = model->pc;
-}
-
 static void force_segv(uint64_t far)
 {
     if (f_force_sig_fault) f_force_sig_fault(UZ_SIGSEGV, UZ_SEGV_ACCERR, (void *)far);
@@ -1610,51 +1610,8 @@ static int uz_fp_snapshot(struct uz_fpstate *state)
 static int uz_fp_commit(const struct uro_load *d, const uint8_t *bytes)
 {
     struct uz_fpstate state __attribute__((aligned(16)));
-    unsigned i;
-
-    if (d->rt > 31U || (d->count == 2U && d->rt2 > 31U)) return -EOPNOTSUPP;
     if (uz_fp_snapshot(&state)) return -EOPNOTSUPP;
-    for (i = 0; i < 16U; ++i)
-        state.vregs[d->rt][i] = i < d->size ? bytes[i] : 0;
-    if (d->count == 2U) {
-        for (i = 0; i < 16U; ++i)
-            state.vregs[d->rt2][i] = i < d->size ? bytes[d->size + i] : 0;
-    }
-    f_fp_update(&state);
-    return 0;
-}
-
-/* LD1/LD2/LD3/LD4: distribute one contiguous byte range into up to four
- * destination V registers, de-interleaving for LD2/LD3/LD4.  The memory
- * offset of (repeat r, element e, structure s) is
- * ((r * elements + e) * selem + s) * esize and the register offset is
- * e * esize, which is exactly the ARM ARM formula.  A 64-bit datasize
- * zero-extends the upper half of every destination register. */
-static int uz_fp_commit_multi(const struct uro_load *d, const uint8_t *bytes)
-{
-    struct uz_fpstate state __attribute__((aligned(16)));
-    unsigned nregs = d->nregs * d->selem;
-    unsigned r, s, e, i;
-
-    if (d->nregs < 1U || d->nregs > 4U || d->selem < 1U || d->selem > 4U ||
-        nregs > 4U || d->esize < 1U || d->esize > 16U ||
-        d->elements < 1U || d->elements > 16U || d->size > 16U)
-        return -EOPNOTSUPP;
-    for (i = 0; i < nregs; ++i)
-        if (d->dst[i] > 31U) return -EOPNOTSUPP;
-
-    if (uz_fp_snapshot(&state)) return -EOPNOTSUPP;
-    for (r = 0; r < d->nregs; ++r) {
-        for (s = 0; s < d->selem; ++s) {
-            unsigned dst = d->dst[r * d->selem + s];
-            for (e = 0; e < d->elements; ++e) {
-                uint64_t src = ((uint64_t)(r * d->elements + e) * d->selem + s) * d->esize;
-                memcpy(&state.vregs[dst][e * d->esize], bytes + src, d->esize);
-            }
-            if (d->size < 16U)
-                memset(&state.vregs[dst][d->size], 0, 16U - d->size);
-        }
-    }
+    uro_load_commit_vector(d, bytes, state.vregs);
     f_fp_update(&state);
     return 0;
 }
@@ -2298,7 +2255,8 @@ static int uz_win_load(struct uro_regs *model, uint32_t insn, void *mm, int allo
      * decline and let the native single step follow it exactly. */
     if (d.excl) return 0;
     if (d.vector || d.multi || !d.total || d.total > sizeof(bytes)) return 0;
-    if (!uz_user_range(d.address, d.total) || d.address + d.total < d.address) return 0;
+    if (uz_load_feature(&d)) return 0;
+    if (uz_data_range(d.address, d.total, &d.address) || uz_load_alignment(&d)) return 0;
     /* A writeback that also names a destination is unpredictable enough that the
      * model would have to guess the hardware's choice. */
     if (d.writeback && ((d.rt != 31U && d.rn == d.rt) ||
@@ -2307,7 +2265,8 @@ static int uz_win_load(struct uro_regs *model, uint32_t insn, void *mm, int allo
     if (read_range(mm, d.address, (unsigned)d.total, allow_fake, bytes, &bad) < 0)
         return 0;
     uz_win_forward(plan, d.address, bytes, (unsigned)d.total);
-    uz_commit(model, &d, bytes);
+    if (d.acquire) __asm__ volatile("dmb ishld" : : : "memory");
+    uro_load_commit_gpr(&d, bytes, model->x, &model->sp, &model->pc);
     return 1;
 }
 
@@ -2319,15 +2278,16 @@ static int uz_win_xload(struct uro_regs *model, uint32_t insn, void *mm, int all
                         unsigned monsize, uint64_t *mon, struct uz_llsc *plan)
 {
     unsigned size = 0, rt = 0, rn = 0;
-    uint64_t value = 0, bad = 0;
+    uint64_t value = 0, bad = 0, address;
 
     if (!uz_is_ldxr(insn, &size, &rt, &rn)) return 0;
     /* A reservation of a different width cannot be the one the STXR observes. */
     if ((1U << size) != monsize) return 0;
     if (rn == 31U || (model->x[rn] & (UINT64_C(1) << size) - 1U) != 0U) return 0;
-    if (read_range(mm, model->x[rn], 1U << size, allow_fake, (uint8_t *)&value, &bad) < 0)
+    if (uz_data_range(model->x[rn], 1U << size, &address)) return 0;
+    if (read_range(mm, address, 1U << size, allow_fake, (uint8_t *)&value, &bad) < 0)
         return 0;
-    uz_win_forward(plan, model->x[rn], (uint8_t *)&value, 1U << size);
+    uz_win_forward(plan, address, (uint8_t *)&value, 1U << size);
     if (rt != 31U) model->x[rt] = value & uz_win_mask(8U << size);
     *mon = model->x[rn];
     plan->pair = 0;
@@ -2349,12 +2309,13 @@ static int uz_win_store(struct uro_regs *model, uint32_t insn, struct uz_llsc *p
     if (!g_write_gup_flags) return 0;
     if (uro_decode_store(insn, model, &st)) return 0;
     if (st.vector || st.zva || !st.total || st.total > UZ_LLSC_BYTES_MAX) return 0;
-    if (!uz_user_range(st.address, st.total) || st.address + st.total < st.address)
+    if (uz_data_range(st.address, st.total, &st.address) ||
+        uz_data_range(mon, monsize, &mon))
         return 0;
     if (plan->npend == UZ_LLSC_MEM_MAX) return 0;
     /* A store that overlaps the monitored word clears the local monitor, so the
      * native STXR would fail: leave the whole window native. */
-    if (st.address < mon + (UINT64_C(1) << monsize) &&
+    if (st.address < mon + monsize &&
         mon < st.address + st.total)
         return 0;
     /* An illegal store must keep its native SIGSEGV instead of being absorbed. */
@@ -2655,7 +2616,7 @@ static int uz_llsc_entry_skipped(uint64_t ldxr_pc, uint64_t pc,
  * The sampled access itself does not participate: it has not committed at the
  * fault, so it may overwrite the LDXR destination, sample a pair or vector
  * register, or write back over the base.  Only the LDXR base matters. */
-static void uz_llsc_prepare(const struct uro_regs *regs, uint64_t pc,
+static void uz_llsc_prepare(const struct pt_regs *regs, uint64_t pc,
                             const struct uz_sample *sample, struct uz_llsc *out)
 {
     struct uz_pre_state st;
@@ -2759,7 +2720,16 @@ scan_done:
     /* Second pass: rewind with the alignment invariant.  A mask write that can
      * only clear the low log2(size) bits of the base is the identity for every
      * value the hardware could have reserved. */
-    uz_pre_reset(&st, regs);
+    {
+        /* Only copy the frame after a real earlier exclusive was found.
+         * Ordinary reads and memo hits never need a synthetic register file. */
+        struct uro_regs model;
+        memcpy(model.x, regs->regs, sizeof(model.x));
+        model.sp = regs->sp;
+        model.pc = pc;
+        model.pstate = regs->pstate;
+        uz_pre_reset(&st, &model);
+    }
     uz_insn_cursor_reset(&cursor);
     for (at = pc - 4U; at > ldxr_pc; at -= 4U) {
         if (uz_insn_back_read(&cursor, at, &insn, uz_fetch_insns, mm)) return;
@@ -2810,7 +2780,7 @@ static void uz_llsc_commit(struct pt_regs *regs, uint64_t fault_pc,
     } else {
         return;
     }
-    if (!total || !uz_user_range(base, total) || base + total < base) return;
+    if (uz_data_range(base, total, &base)) return;
     {
         void *mm = mm_of_task(current);
 
@@ -3037,8 +3007,8 @@ static int uz_atomic_emulate(struct pt_regs *regs, uint64_t far, void *mm,
     uint64_t mask, o0, o1, n0, n1, src, expect, expect2;
     unsigned i;
 
-    if (uro_decode_atomic(opcode, model, &a) || a.address != far) return -1;
-    if (!uz_user_range(a.address, a.total)) return -1;
+    if (uro_decode_atomic(opcode, model, &a) ||
+        uz_data_range(a.address, a.total, &a.address) || a.address != far) return -1;
     for (i = 0; i < (a.count == 2U ? 2U : 1U); ++i) {
         uint64_t at = a.address + (uint64_t)i * a.size;
         struct uz_vma_view vma;
@@ -3624,7 +3594,7 @@ static void uz_step_prev(struct pt_regs *regs, struct uz_step *s)
 static int uz_step_force(struct pt_regs *regs, struct uz_step *s)
 {
     uint32_t insn;
-    uint64_t value;
+    uint64_t value, address;
     unsigned size, rs, rt, rn;
     void *mm;
 
@@ -3632,21 +3602,21 @@ static int uz_step_force(struct pt_regs *regs, struct uz_step *s)
         !uz_is_stxr(insn, &size, &rs, &rt, &rn))
         return -1;
     if ((1U << size) != s->size || uz_pt_gpr(regs, rn) != s->base ||
-        !uz_user_range(s->base, s->size))
+        uz_data_range(s->base, s->size, &address))
         return -1;
     value = rt == 31U ? 0 : regs->regs[rt];
     mm = mm_of_task(current);
     uz_write_enter();
-    if (f_copy_out((void *)(uintptr_t)s->base, &value, s->size)) {
+    if (f_copy_out((void *)(uintptr_t)address, &value, s->size)) {
         uz_write_leave();
         return -1;
     }
     if (mm == g_sess.mm)
-        uz_image_store(s->base, (const uint8_t *)&value, s->size);
+        uz_image_store(address, (const uint8_t *)&value, s->size);
     else if (mm)
-        uz_shadow_store_range(mm, s->base, (const uint8_t *)&value, s->size);
-    if (mm && uz_page_for_fault(mm, s->base))
-        uz_rearm_written(mm, s->base, s->size);
+        uz_shadow_store_range(mm, address, (const uint8_t *)&value, s->size);
+    if (mm && uz_page_for_fault(mm, address))
+        uz_rearm_written(mm, address, s->size);
     uz_write_leave();
     if (s->acquire) __asm__ volatile("dmb ishld" : : : "memory");
     if (s->release) __asm__ volatile("dmb ishst" : : : "memory");
@@ -3660,7 +3630,7 @@ static int uz_step_force(struct pt_regs *regs, struct uz_step *s)
 static int uz_step_force_pair(struct pt_regs *regs, struct uz_step *s)
 {
     uint32_t insn;
-    uint64_t values[2];
+    uint64_t values[2], address;
     unsigned size, rs, rt, rt2, rn, total;
     void *mm;
 
@@ -3670,21 +3640,21 @@ static int uz_step_force_pair(struct pt_regs *regs, struct uz_step *s)
     if ((1U << size) != s->size || uz_pt_gpr(regs, rn) != s->base)
         return -1;
     total = s->size * 2U;
-    if (!uz_user_range(s->base, total) || s->base + total < s->base) return -1;
+    if (uz_data_range(s->base, total, &address)) return -1;
     values[0] = rt == 31U ? 0 : regs->regs[rt];
     values[1] = rt2 == 31U ? 0 : regs->regs[rt2];
     mm = mm_of_task(current);
     uz_write_enter();
-    if (f_copy_out((void *)(uintptr_t)s->base, values, total)) {
+    if (f_copy_out((void *)(uintptr_t)address, values, total)) {
         uz_write_leave();
         return -1;
     }
     if (mm == g_sess.mm)
-        uz_image_store(s->base, (const uint8_t *)values, total);
+        uz_image_store(address, (const uint8_t *)values, total);
     else if (mm)
-        uz_shadow_store_range(mm, s->base, (const uint8_t *)values, total);
-    if (mm && uz_page_for_fault(mm, s->base))
-        uz_rearm_written(mm, s->base, total);
+        uz_shadow_store_range(mm, address, (const uint8_t *)values, total);
+    if (mm && uz_page_for_fault(mm, address))
+        uz_rearm_written(mm, address, total);
     uz_write_leave();
     if (s->acquire) __asm__ volatile("dmb ishld" : : : "memory");
     if (s->release) __asm__ volatile("dmb ishst" : : : "memory");
@@ -3922,63 +3892,47 @@ static void uz_copy_mm_after(hook_fargs2_t *args, void *udata)
  * whose access would have raised the original fault.  When `llsc` is not NULL
  * the function also records, before committing any register, whether a
  * bounded exclusive sequence can be completed by the caller. */
-/* LDTR/LDTRB/LDTRH/LDTRSW are the unprivileged forms of the unscaled load.
- * At EL0 they perform exactly the same access as LDUR/LDURB/LDURH/LDURSW, so
- * a trapped read can be completed through the ordinary encoding instead of
- * becoming a synthetic SIGSEGV that an app could use as a read-trap signal.
- * Only the mode bits 11:10 differ; the address and writeback rules are the
- * same and the decoder already rejects every other unprivileged combination. */
-static uint32_t uz_unprivileged_alias(uint32_t insn)
-{
-    unsigned cls = insn & 0x3f000000U;
-
-    if (cls != 0x38000000U && cls != 0x3c000000U) return 0;
-    if ((insn & (1U << 21)) || ((insn >> 10) & 3U) != 2U) return 0;
-    return insn & ~0x00000c00U;
-}
-
 static int uz_emulate_load(struct pt_regs *regs, uint64_t pc, uint32_t opcode,
                            uint64_t far, int check_far, uint64_t *bad,
                            struct uz_llsc *llsc)
 {
-    struct uro_regs model;
     struct uro_load load;
-    uint64_t total;
+    uint64_t total, address;
     uint8_t bytes[64];
     int use_fake = 0, covered;
-    unsigned i;
     void *mm = mm_of_task(current);
     struct uz_page *read_page;
 
     *bad = 0;
-    for (i = 0; i < 31; ++i) model.x[i] = regs->regs[i];
-    model.sp = regs->sp;
-    model.pc = pc;
-    model.pstate = regs->pstate;
-
-    /* LSE RMW can report a read ESR. Share the one opcode/model with the load
-     * decoder; a successful atomic still cancels native step at the caller. */
-    if (!uz_atomic_emulate(regs, far, mm, opcode, &model)) return 1;
     {
         uint64_t reject = UINT64_C(31) | (UINT64_C(1) << 20);
-
         if (!uz_step_current()) reject |= UINT64_C(1) << 21;
-        if ((model.pstate & reject) || (pc & 3U) || !uz_user_range(pc, 4))
-            return -1;
+        if ((regs->pstate & reject) || (pc & 3U) || !uz_user_range(pc, 4)) return -1;
     }
-    if (uro_decode(opcode, &model, &load)) {
-        uint32_t alias = uz_unprivileged_alias(opcode);
-
-        if (!alias || uro_decode(alias, &model, &load)) return -2;
+    /* Decode pure loads first. Only the uncommon RMW path needs a full model;
+     * this also prevents LDAPR being mistaken for an LSE modifying operation. */
+    if (uro_decode_load(opcode, regs->regs, regs->sp, pc, &load)) {
+        struct uro_regs model;
+        memcpy(model.x, regs->regs, sizeof(model.x));
+        model.sp = regs->sp;
+        model.pc = pc;
+        model.pstate = regs->pstate;
+        if (!uz_atomic_emulate(regs, far, mm, opcode, &model)) return 1;
+        return -2;
     }
     /* A vector load has no GPR destination to fall back on, so without the
      * native FPSIMD helpers the honest answer is the old fail-closed signal. */
     if (load.vector && !g_fp_ready) return -6;
+    /* PAGE_AP data aborts prove ISA support. Instruction-trap callers and
+     * ahead-of-PC LL/SC windows do not have that guarantee. */
+    if (!check_far && uz_load_feature(&load)) return -2;
     total = load.total;
-    if (!total || total > sizeof(bytes) || !uz_user_range(load.address, total) ||
-        (load.writeback && !uz_user_range(load.wb, 1)))
+    if (!total || total > sizeof(bytes) || uz_data_range(load.address, total, &address) ||
+        uz_load_alignment(&load))
         return -3;
-    if (check_far && (far < load.address || far - load.address >= total)) return -3;
+    /* A post-index result is a register value, not another memory access.
+     * Preserve its tag and do not require it to point into a mapped range. */
+    if (check_far && (far < address || far - address >= total)) return -3;
     UZ_PERF_ADD(loads, 1);
     if (llsc) {
         struct uz_sample sample;
@@ -3993,49 +3947,35 @@ static int uz_emulate_load(struct pt_regs *regs, uint64_t pc, uint32_t opcode,
             sample.acquire = load.acquire;
             sample.size = load.size;
         }
-        if (            !__atomic_load_n(&g_suspend, __ATOMIC_ACQUIRE))
-            uz_llsc_prepare(&model, pc, &sample, llsc);
+        if (!__atomic_load_n(&g_suspend, __ATOMIC_ACQUIRE))
+            uz_llsc_prepare(regs, pc, &sample, llsc);
     }
 
     use_fake = !__atomic_load_n(&g_suspend, __ATOMIC_ACQUIRE);
-    if (total <= g_page_size - (load.address & (g_page_size - 1U)) &&
-        (read_page = uz_page_for_fault(mm, load.address)) != NULL &&
+    if (total <= g_page_size - (address & (g_page_size - 1U)) &&
+        (read_page = uz_page_for_fault(mm, address)) != NULL &&
         !__atomic_load_n(&read_page->dead, __ATOMIC_ACQUIRE) &&
         __atomic_load_n(&read_page->want, __ATOMIC_ACQUIRE)) {
         /* Resolve again after the proof; mremap may have published a new
          * index. Descriptor slots and their buffers remain stable. */
         uz_ext_drain(mm, read_page);
-        page_view_mm(mm, read_page, load.address & (g_page_size - 1U),
+        page_view_mm(mm, read_page, address & (g_page_size - 1U),
                      (unsigned)total, bytes, !use_fake);
         covered = 1;
         UZ_PERF_ADD(single_page, 1);
     } else {
         /* Locate and copy each segment once. No registers are committed until
          * every segment (including any native neighbour) has succeeded. */
-        covered = read_range(mm, load.address, (unsigned)total, use_fake, bytes, bad);
+        covered = read_range(mm, address, (unsigned)total, use_fake, bytes, bad);
         if (covered < 0) return covered;
     }
 
-    if (load.multi) {
-        if (uz_fp_commit_multi(&load, bytes)) return -6;
-        if (load.writeback) {
-            if (load.rn == 31U) model.sp = load.wb;
-            else model.x[load.rn] = load.wb;
-        }
-        model.pc += 4U;
-    } else if (load.vector) {
-        /* Commit the vector state first; a refused helper leaves every GPR and
-         * PC untouched, which is what fail-closed promises. */
-        if (uz_fp_commit(&load, bytes)) return -6;
-        if (load.writeback) {
-            if (load.rn == 31U) model.sp = load.wb;
-            else model.x[load.rn] = load.wb;
-        }
-        model.pc += 4U;
-    } else {
-        uz_commit(&model, &load, bytes);
-    }
-    commit_model(regs, &model);
+    /* One ordered commit for all load classes. The FPSIMD helper may refuse
+     * live SVE/SME; no GPR or PC has changed at that point. All source bytes
+     * are captured before an acquire barrier or any architectural commit. */
+    if (load.acquire) __asm__ volatile("dmb ishld" : : : "memory");
+    if (load.vector && uz_fp_commit(&load, bytes)) return -6;
+    uro_load_commit_gpr(&load, bytes, regs->regs, &regs->sp, &regs->pc);
     if (covered && use_fake)
         __atomic_fetch_add(&g_sess.hits, 1, __ATOMIC_RELAXED);
     else if (covered)
@@ -4077,7 +4017,7 @@ static void uz_abort_before(hook_fargs4_t *args, void *udata)
         ec != UZ_EC_DABT_LOW ||
         (esr & (UZ_FSC_MASK | UZ_ESR_FNV | UZ_ESR_S1PTW | UZ_ESR_EA)) != UZ_FSC_PERM_LEAF ||
         (g_abort_has_iss2 && (esr & UZ_ESR_ISS2)) ||
-        !uz_user_range(far, 1))
+        uz_data_range(far, 1, &far))
         return;
     /* A pending deferred replay expects at most a retry of the same
      * instruction (a cross-page store faulting on its next page).  Any other

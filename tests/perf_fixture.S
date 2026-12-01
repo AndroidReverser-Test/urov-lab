@@ -38,6 +38,18 @@ perf_llsc_clrex:
     stxr w4, x2, [x0]
     mov w0, w4
     ret
+/* The window must not emulate this ahead of the CPU when LRCPC2 is absent. */
+.global perf_llsc_optional
+.global perf_optional_word
+.type perf_llsc_optional,%function
+perf_llsc_optional:
+    ldxr x2, [x0]
+    ldr x3, [x1]
+perf_optional_word:
+    .inst 0xd9400005 // LDAPUR X5,[X0], FEAT_LRCPC2
+    stxr w4, x2, [x0]
+    mov w0, w4
+    ret
 .global perf_llsc_skip
 .type perf_llsc_skip,%function
 perf_llsc_skip:

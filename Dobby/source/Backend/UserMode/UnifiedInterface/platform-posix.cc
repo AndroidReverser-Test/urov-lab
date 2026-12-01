@@ -26,6 +26,10 @@
 #include "logging/check_logging.h"
 #include "PlatformUnifiedInterface/platform.h"
 
+#if defined(__linux__)
+#include "common/linux/memfd.h"
+#endif
+
 #if defined(__APPLE__)
 #include <dlfcn.h>
 #include <mach/mach.h>
@@ -131,13 +135,36 @@ void *OSMemory::Allocate(size_t size, MemoryPermission access) {
 void *OSMemory::Allocate(size_t size, MemoryPermission access, void *fixed_address) {
   int prot = GetProtectionFromMemoryPermission(access);
 
+#if defined(__linux__)
+  // Preserve private/COW and fork semantics. Code pools become RX before any
+  // writes; DobbyCodePatch keeps EXEC set during its RX -> RWX -> RX cycle.
+  int flags = MAP_PRIVATE;
+#else
   int flags = MAP_PRIVATE | MAP_ANONYMOUS;
+#endif
   if (fixed_address != nullptr) {
+#if defined(__linux__)
+    // The /proc/maps snapshot may race another thread. Never replace a VMA
+    // which appeared in that gap while the memfd was being created.
+    flags |= 0x100000; // MAP_FIXED_NOREPLACE (Linux >= 4.17)
+#else
     flags = flags | MAP_FIXED;
+#endif
   }
+#if defined(__linux__)
+  void *result = DobbyMapMemfd(fixed_address, size, prot, flags);
+#else
   void *result = mmap(fixed_address, size, prot, flags, kMmapFd, kMmapFdOffset);
+#endif
   if (result == MAP_FAILED)
     return nullptr;
+#if defined(__linux__)
+  if (fixed_address && result != fixed_address) {
+    munmap(result, size); // old kernels can ignore MAP_FIXED_NOREPLACE
+    errno = EEXIST;
+    return nullptr;
+  }
+#endif
 
   return result;
 }

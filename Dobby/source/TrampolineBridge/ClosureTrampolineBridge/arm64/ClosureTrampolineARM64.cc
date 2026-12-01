@@ -33,7 +33,10 @@ ClosureTrampoline *GenerateClosureTrampoline(void *carry_data, void *carry_handl
   *(addr_t *)(tramp_buf + closure_tramp_off) = (addr_t)closure_tramp;
   *(addr_t *)(tramp_buf + closure_bridge_addr_off) = (addr_t)closure_bridge_addr;
   auto tramp_block = gMemoryAllocator.allocExecBlock(tramp_size);
-  DobbyCodePatch((void *)tramp_block.addr(), tramp_buf, tramp_size);
+  if (!tramp_block.addr() || DobbyCodePatch((void *)tramp_block.addr(), tramp_buf, tramp_size) != 0) {
+    delete closure_tramp;
+    return nullptr;
+  }
 #else
   TurboAssembler turbo_assembler_;
 #define _ turbo_assembler_. // NOLINT: clang-tidy

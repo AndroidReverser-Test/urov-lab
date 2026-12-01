@@ -30,7 +30,6 @@
 #define KCLF_PROT_EXEC 0x4
 #define KCLF_MAP_SHARED 0x01
 #define KCLF_MAP_PRIVATE 0x02
-#define KCLF_MAP_ANONYMOUS 0x20
 #define KCLF_RTLD_NOW 0x2
 #define KCLF_O_RDONLY 0
 
@@ -1144,7 +1143,7 @@ static long kclf_check_library(const char *path)
  * hijack, so the pt_regs frame still carries the user SP the thread will resume
  * with.  Using a region below that SP keeps SP (and, for usleep(), the timespec
  * pointer in x0) inside the thread's normal stack mapping instead of a
- * short-lived anonymous block.  If the frame cannot be located, the stack is a
+ * short-lived private memfd block. If the frame cannot be located, the stack is a
  * small altstack, or the thread is too close to its guard page, the caller
  * keeps the dedicated transient stack block. */
 /* Choose the interrupted thread's own stack, below its current SP.  This is an
@@ -1242,7 +1241,7 @@ long kclf_exec_prepare(struct kclf_req *r)
         r->code_path[sizeof(r->code_path) - 1] = 0;
     }
 
-    /* The transient region is one anonymous mapping whose blocks are placed in
+    /* The transient region is one private memfd mapping whose blocks are placed in
      * a random order with random pad pages between them: RW ABI parameters
      * (1 page), RW private parameters (1 page) and a PROT_NONE guard + RW stack
      * (1 + S pages, S = 6..14).  Nothing executable lives here.  The EL0
@@ -1281,8 +1280,7 @@ long kclf_exec_prepare(struct kclf_req *r)
             pages += pads[i];
         }
         len = (u64)pages * page;
-        addr = kclf_ks.vm_mmap(0, 0, len, KCLF_PROT_READ | KCLF_PROT_WRITE,
-                               KCLF_MAP_PRIVATE | KCLF_MAP_ANONYMOUS, 0);
+        addr = kclf_map_memfd(0, len, KCLF_PROT_READ | KCLF_PROT_WRITE, KCLF_MAP_PRIVATE);
         if (!addr || kclf_is_err((void *)addr)) {
             kclf_set_err(r, "mmap failed 0x%llx", (unsigned long long)addr);
             return addr ? (long)addr : -ENOMEM;
@@ -1387,7 +1385,7 @@ long kclf_exec_prepare(struct kclf_req *r)
     }
 
     /* The trampoline page is already read+execute (kclf_map_file_code); the
-     * anonymous region has no executable page at all. */
+     * private memfd region has no executable page at all. */
     mret = raw_syscall3(__NR_mprotect, (long)r->guard_addr, (long)page, 0);
     if (mret) {
         kclf_set_err(r, "stack guard failed rc=%ld", mret);

@@ -6,6 +6,8 @@ cd "$(dirname "$0")/.."
 out=${UROV_TEST_OUT:-out/compat-1.2.5}
 mkdir -p "$out"
 flags=(-std=gnu11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined)
+cc "${flags[@]}" tests/load_test.c module/decode.c -o "$out/load-test"
+"$out/load-test"
 cc "${flags[@]}" -pthread tests/optimization_test.c -o "$out/optimization"
 "$out/optimization"
 cc "${flags[@]}" tests/pt_leaf_test.c -o "$out/pt-leaf"
