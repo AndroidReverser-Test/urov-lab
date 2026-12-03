@@ -2,6 +2,10 @@
 
 ## 中文
 
+**2026-12-03 源码更新：非 KCLF 优化。** SET 改为页锁内发布，取消不必要的全局读者等待；增加批量 SET、无关 readv 快速排除、子 mm hash/增量索引、REGISTER/GUP 缓存及重复 TLB flush 清理。Dobby 优化分配并新增显式同页批量 patch。Pixel 6 三读者 SET P50 约 12 ms → 10 μs，16 页批量 SET 约快 2.2 倍，同页 16 处批量 patch 约快 15.6 倍；单页无读者 SET 与直接吞吐不承诺加速。KCLF 源码不变，ABI v1 保持兼容；最终构建、回归、测量口径与限制见 [优化记录](docs/non-kclf-optimization-2026-12-03.zh-CN.md)。既有 Release 附件未更新。
+
+**2026-12-02 源码更新：读取热路径与可靠性。** 修复 RX 代码页退役后仍按旧指令快照模拟的问题；增加子进程地址索引、注册编号直接索引，减少重复页查找与 LL/SC 状态清零，并让子进程复用逐字校验的指令缓存。Pixel 6 同口径测试中，256 页子进程短读取为 4.421 → 0.454 μs，长回溯读取为 21.750 → 0.762 μs；owner 各路径改善约 4%–8%，不是所有负载的统一加速比。新增并发、退役和缓存失效回归，完整读取矩阵、73 项 App 及 manual/linker 各三轮集成通过。实现分析、成本、测量与边界见 [本次审计](docs/hotpath-audit-2026-12-02.zh-CN.md)。版本与 ABI 保持 1.2.5/v1，既有 Release 附件未更新。
+
 Android ARM64 用户态代码页读取覆盖实验模块，基于 UROV-Y 2.28.0，固定使用 **PAGE_AP / all-callers**。取指执行物理代码页，支持的数据读取路径由注册的影像替代；无需配置读取指令地址或调用者白名单。当前完整原理、实现流程与限制见 [1.2.5 技术博客](docs/implementation-1.2.5.zh-CN.md)，全部资料见 [文档索引](docs/README.md)。
 
 当前 UROV 版本为 **1.2.5：并发、内存与兼容诊断优化**。在 [1.2.4](docs/compatibility-audit-1.2.4.zh-CN.md) 的原生 PTL/GUP 适配上，增加每页影像锁、RX 三页缓冲、覆盖缓冲预算、可调 fork 预留、缺页映射身份复核，以及可选 KCLF。Pixel 6 / Android 16 / Linux 6.1.134 的实机验证与限制见 [1.2.5 审计](docs/compatibility-audit-1.2.5.zh-CN.md)。集成流程见 [INTEGRATION.md](docs/INTEGRATION.md)，后续 Dobby/KCLF 的 memfd 分配、失败传播与 TLS 改动见 [映射生命周期](docs/mapping-lifecycle.zh-CN.md)。

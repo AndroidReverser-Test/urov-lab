@@ -8,6 +8,8 @@
 
 | 文档 | 适合解决的问题 |
 |---|---|
+| [2026-12-03 非 KCLF 优化](non-kclf-optimization-2026-12-03.zh-CN.md) | SET 页锁发布、批量 API、readv/子 mm/REGISTER/GUP/TLB 与 Dobby 优化、最终回归和测量边界 |
+| [2026-12-02 热路径与可靠性](hotpath-audit-2026-12-02.zh-CN.md) | 整体实现分析、退役代码取指修复、子进程索引与缓存、前后实测和并发回归 |
 | [项目 README](../README.md) | 构建、加载、测试、控制命令与下载入口 |
 | [2026-12-01 统一读取模拟](load-emulation-refactor-2026-12-01.zh-CN.md) | GPR/FPSIMD/RCpc/TBI 覆盖、CPU/KPM 差分、性能口径与本地产物 |
 | [1.2.5 技术博客](implementation-1.2.5.zh-CN.md) | 从双视图概念到异常模拟、内核代读、并发与生命周期的完整源码分析 |

@@ -66,36 +66,35 @@ struct MemoryAllocator {
   inline static MemoryAllocator *Shared();
 
   MemBlock allocMemBlock(size_t in_size, bool is_exec = true) {
-    if (in_size > OSMemory::PageSize()) {
-      ERROR_LOG("alloc size too large: %d", in_size);
+    const int page_size = OSMemory::PageSize();
+    if (!in_size || page_size <= 0 || in_size > (size_t)page_size) {
+      ERROR_LOG("invalid allocation size: %zu", in_size);
       return {};
     }
 
     uint8_t *result = nullptr;
-    auto allocators = is_exec ? code_page_allocators : data_page_allocators;
-    for (auto allocator : allocators) {
-      result = (uint8_t *)allocator->alloc(in_size);
+    auto &allocators = is_exec ? code_page_allocators : data_page_allocators;
+    // Pages are append-only. The newest page normally has space, so avoid
+    // probing every exhausted older page for each small trampoline block.
+    for (size_t i = allocators.size(); i != 0; --i) {
+      result = (uint8_t *)allocators[i - 1]->alloc((uint32_t)in_size);
       if (result)
         break;
     }
 
     if (!result) {
       {
-        auto page = OSMemory::Allocate(OSMemory::PageSize(), kNoAccess);
+        auto page = OSMemory::Allocate(page_size, kNoAccess);
         if (!page)
           return {};
-        if (!OSMemory::SetPermission(page, OSMemory::PageSize(), is_exec ? kReadExecute : kReadWrite)) {
-          OSMemory::Free(page, OSMemory::PageSize());
+        if (!OSMemory::SetPermission(page, page_size, is_exec ? kReadExecute : kReadWrite)) {
+          OSMemory::Free(page, page_size);
           return {};
         }
-        auto page_allocator = new simple_linear_allocator_t((uint8_t *)page, OSMemory::PageSize());
-        if (is_exec)
-          code_page_allocators.push_back(page_allocator);
-        else
-          data_page_allocators.push_back(page_allocator);
+        auto page_allocator = new simple_linear_allocator_t((uint8_t *)page, page_size);
+        allocators.push_back(page_allocator);
       }
-      auto allocator = is_exec ? code_page_allocators.back() : data_page_allocators.back();
-      result = (uint8_t *)allocator->alloc(in_size);
+      result = (uint8_t *)allocators.back()->alloc((uint32_t)in_size);
     }
     return MemBlock((addr_t)result, in_size);
   }

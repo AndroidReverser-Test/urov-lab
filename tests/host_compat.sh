@@ -16,6 +16,15 @@ cc "${flags[@]}" tests/runtime_compat_test.c module/decode.c -o "$out/runtime-co
 "$out/runtime-compat"
 cc "${flags[@]}" -pthread tests/page_index_test.c -o "$out/page-index"
 "$out/page-index"
+cc "${flags[@]}" -pthread tests/mm_index_test.c -o "$out/mm-index"
+"$out/mm-index"
+for test in allocator patch; do
+    c++ -std=c++17 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
+        -Wno-unused-parameter -Wno-sign-compare -Wno-empty-body -Wno-unused-but-set-variable \
+        -IDobby -IDobby/include -IDobby/source -IDobby/external -IDobby/external/logging \
+        "tests/dobby_${test}_test.cpp" -o "$out/dobby-$test"
+    "$out/dobby-$test"
+done
 cc "${flags[@]}" -Wno-unused-function app/compat_check.c -o "$out/compat-check"
 "$out/compat-check" "$@"
 python3 tests/inspect_cli_test.py "$out/compat-check" ${1:+"$1"}

@@ -20,7 +20,7 @@ function Check([string]$step) { if ($LASTEXITCODE -ne 0) { throw "$step failed (
     ('-DCMAKE_TOOLCHAIN_FILE=' + (Join-Path $Ndk 'build\cmake\android.toolchain.cmake')) `
     -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-26 -DANDROID_STL=c++_static -DCMAKE_BUILD_TYPE=Release
 Check 'CMake configuration'
-& $Cmake --build (Join-Path $out 'native') --target uzhost uzpayload uzprobe relro-test dobby-memfd-test --parallel 8
+& $Cmake --build (Join-Path $out 'native') --target uzhost uzpayload uzprobe relro-test dobby-memfd-test dobby-patch-device --parallel 8
 Check 'Native build'
 & javac -encoding UTF-8 -source 8 -target 8 -Xlint:-options -bootclasspath $android `
     -classpath (Join-Path $bin 'core-lambda-stubs.jar') `

@@ -41,6 +41,28 @@ if ($LASTEXITCODE -ne 0) { throw 'Concurrent page index regression build failed'
     (Join-Path $PSScriptRoot 'lifecycle_device.c') (Join-Path $root 'api/src/urov.c') `
     -o (Join-Path $out 'lifecycle-device')
 if ($LASTEXITCODE -ne 0) { throw 'Device lifecycle regression build failed' }
+& $clang @flags ('-I' + (Join-Path $root 'api/include')) `
+    (Join-Path $PSScriptRoot 'hotpath_device.c') (Join-Path $PSScriptRoot 'hotpath_fixture.S') `
+    (Join-Path $root 'api/src/urov.c') -o (Join-Path $out 'hotpath-device')
+if ($LASTEXITCODE -ne 0) { throw 'Hot-path and retired instruction regression build failed' }
+foreach ($test in @('throughput', 'batch')) {
+    & $clang @flags -pthread ('-I' + (Join-Path $root 'api/include')) `
+        (Join-Path $PSScriptRoot ($test + '_device.c')) (Join-Path $PSScriptRoot 'throughput_fixture.S') `
+        (Join-Path $root 'api/src/urov.c') -o (Join-Path $out ($test + '-device'))
+    if ($LASTEXITCODE -ne 0) { throw "$test device regression build failed" }
+}
+& $clang @flags -pthread (Join-Path $PSScriptRoot 'mm_index_test.c') -o (Join-Path $out 'mm-index-test')
+if ($LASTEXITCODE -ne 0) { throw 'Retained mm identity regression build failed' }
+$dobbyIncludes = @('Dobby', 'Dobby/include', 'Dobby/source', 'Dobby/external', 'Dobby/external/logging') |
+    ForEach-Object { '-I' + (Join-Path $root $_) }
+foreach ($test in @('allocator', 'patch')) {
+    & (Join-Path (Split-Path $clang) 'clang++.exe') --target=aarch64-linux-android26 `
+        -std=c++17 -O2 -Wall -Wextra -Werror -UNDEBUG -static-libstdc++ `
+        -Wno-unused-parameter -Wno-sign-compare -Wno-empty-body -Wno-unused-but-set-variable `
+        '-Wl,-z,max-page-size=16384' '-Wl,-z,common-page-size=4096' @dobbyIncludes `
+        (Join-Path $PSScriptRoot ('dobby_' + $test + '_test.cpp')) -o (Join-Path $out ('dobby-' + $test + '-test'))
+    if ($LASTEXITCODE -ne 0) { throw "Dobby $test regression build failed" }
+}
 & $clang @flags -pthread ('-I' + (Join-Path $root 'api/include')) `
     (Join-Path $PSScriptRoot 'resource_device.c') (Join-Path $root 'api/src/urov.c') `
     -o (Join-Path $out 'resource-device')

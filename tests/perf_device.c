@@ -169,6 +169,33 @@ int main(void)
     __builtin___clear_cache((char *)perf_patch_word, (char *)perf_patch_word + 4);
     close(mem);
     CHECK(perf_mutable(&lock, perf_pages) == 1 && lock == 8);
+    /* A child may now reuse negative instruction proofs. Its memo must
+     * validate the child's actual COW code, including proc writes that do
+     * not pass through mprotect or change the sampled load's PC/opcode. */
+    pid_t memo_child = fork();
+    CHECK(memo_child >= 0);
+    if (!memo_child) {
+        alarm(20);
+        uint64_t child_lock = 5;
+        for (unsigned i = 0; i < 8; ++i)
+            if (perf_mutable(&child_lock, perf_pages) != 1) _exit(20);
+        int child_mem = open("/proc/self/mem", O_RDWR | O_CLOEXEC);
+        uint32_t child_op = 0xc85f7c02U;
+        if (child_mem < 0 || pwrite(child_mem, &child_op, 4,
+                (off_t)(uintptr_t)perf_patch_word) != 4) _exit(21);
+        __builtin___clear_cache((char *)perf_patch_word, (char *)perf_patch_word + 4);
+        if (perf_mutable(&child_lock, perf_pages) != 0 || child_lock != 6) _exit(22);
+        child_op = 0xd503201fU;
+        if (pwrite(child_mem, &child_op, 4, (off_t)(uintptr_t)perf_patch_word) != 4) _exit(23);
+        __builtin___clear_cache((char *)perf_patch_word, (char *)perf_patch_word + 4);
+        close(child_mem);
+        _exit(perf_mutable(&child_lock, perf_pages) == 1 && child_lock == 6 ? 0 : 24);
+    }
+    int memo_status;
+    CHECK(waitpid(memo_child, &memo_status, 0) == memo_child && WIFEXITED(memo_status) &&
+          WEXITSTATUS(memo_status) == 0);
+    CHECK(perf_mutable(&lock, perf_pages) == 1 && lock == 8);
+    puts("PASS child negative memo: proc-written COW code invalidates proof, parent unchanged");
     /* A child's same-VA instruction must use the child's COW native snapshot,
      * while both data views still contain the registered fake bytes. */
     image[257] = 0x7c;

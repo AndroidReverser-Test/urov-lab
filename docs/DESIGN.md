@@ -8,6 +8,8 @@
 
 ### 1.2.5 实现更新 / Current implementation changes
 
+2026-12-03 补充：SET 的影像选择、复制和交换由每页短锁完整保护，旧 image 交换后立即成为 spare，不再等待全局读者 epoch；索引复用与会话释放仍必须等待 epoch。批量 SET 在全批校验和暂存后逐页发布，不保证跨页读事务。PTE helper 已在原生 PTL 内完成全 ASID 广播 TLBI，外围重复全局 flush 已移除；GUP 仍返回独立引用的页副本。子 mm 身份 hash、增量子索引和 REGISTER 元数据复核等当前差异见 [非 KCLF 优化记录](non-kclf-optimization-2026-12-03.zh-CN.md)。
+
 所有 leaf 访问通过 `pt_access.h` 获取 Linux 原生 PTL。5.x/6.x 均优先使用经 BTF 验证的 `apply_to_existing_page_range`，由内核配对 PTL、RCU 和 lockdep；缺失时才考虑受限制的 map-lock 或旧版 allocating callback。mmap trylock 失败时保留原寄存器重试或报告降级，不继续无锁访问。`pt_leaf.h` 在 PTL 内调用经验证的 `__contpte_try_unfold`，由内核拆分连续组并完成 BBM/TLBI，再重新读取目标 PTE 修改 AP；缺少该 helper 时拒绝需要修改的连续 PTE。普通只读检查不拆分连续组。此路径降低对页表锁实现的依赖，不代表整个模块已支持所有 RT/lockdep 配置。
 
 描述符使用稳定槽位，`page_index.h` 原子发布不可变地址索引；mremap 不再移动描述符，旧索引经过 epoch 排空后复用。子快照独立保存映射身份、want/armed/dead/gone；父 SET/保护/unmap 不再改变子状态。涉及受管页的 `MREMAP_DONTUNMAP` 和零旧长度映射复制返回 `EOPNOTSUPP`。移动代码后停用无法继续证明的 LL/SC 分支图。

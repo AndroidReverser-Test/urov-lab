@@ -24,6 +24,8 @@
 
 #define UROV_Z_MAX_PAGES 4096U
 #define UROV_Z_PAGE_DESC_SIZE 32U
+#define UROV_Z_MAX_UPDATES 256U
+#define UROV_Z_UPDATE_DESC_SIZE 24U
 
 enum urov_z_op {
     UROV_Z_QUERY = 1,
@@ -33,6 +35,7 @@ enum urov_z_op {
     UROV_Z_DEACTIVATE = 5,
 
     UROV_Z_SET_PAGE = 6,
+    UROV_Z_SET_PAGES = 7,
 };
 
 enum urov_z_state {
@@ -54,6 +57,7 @@ enum urov_z_state {
 #define UROV_Z_CAP_GUP 0x00002000U
 #define UROV_Z_CAP_STEP 0x00004000U
 #define UROV_Z_CAP_FORK_SNAPSHOT 0x00008000U
+#define UROV_Z_CAP_SET_PAGES 0x00010000U
 
 #define UROV_Z_CAPS (UROV_Z_CAP_MULTI | UROV_Z_CAP_LD1 | UROV_Z_CAP_LD2 | \
                      UROV_Z_CAP_LD3 | UROV_Z_CAP_LD4 | UROV_Z_CAP_CROSS)
@@ -69,6 +73,19 @@ struct uz_page_desc {
 
 UROV_ABI_ASSERT(sizeof(struct uz_page_desc) == UROV_Z_PAGE_DESC_SIZE,
                "UROV-Z page descriptor size");
+
+/* SET_PAGES uses pages_addr/page_count/page_stride in the existing request.
+ * index is the original REGISTER input index; reserved must be zero. */
+struct uz_update_desc {
+    uint64_t fake_addr;
+    uint32_t index;
+    uint32_t offset;
+    uint32_t length;
+    uint32_t reserved;
+};
+
+UROV_ABI_ASSERT(sizeof(struct uz_update_desc) == UROV_Z_UPDATE_DESC_SIZE,
+               "UROV-Z update descriptor size");
 
 struct urov_z_request {
     uint32_t size;

@@ -60,7 +60,7 @@ int urov_call(const struct urov_client *client, struct urov_z_request *request)
     long ret;
     if (!client || client->private_ready != UROV_CLIENT_READY || !request)
         return -EINVAL;
-    if (request->op < UROV_Z_QUERY || request->op > UROV_Z_SET_PAGE) return -EINVAL;
+    if (request->op < UROV_Z_QUERY || request->op > UROV_Z_SET_PAGES) return -EINVAL;
     wire = *request;
     wire.size = sizeof(wire);
     wire.version = UROV_Z_ABI_VERSION;
@@ -184,6 +184,37 @@ int urov_set_page(const struct urov_client *client, uint32_t index,
     q.fake_addr = (uintptr_t)image;
     q.length = length;
     return call_status(client, &q, out);
+}
+
+int urov_set_pages(const struct urov_client *client,
+                   const struct urov_update *updates, size_t count,
+                   uint64_t expected_generation, struct urov_status *out)
+{
+    struct uz_update_desc local[16], *descs = local;
+    struct urov_z_request q;
+    int ret;
+    if (!out || !updates || !count || count > UROV_Z_MAX_UPDATES) return -EINVAL;
+    if (count > sizeof(local) / sizeof(local[0])) {
+        descs = malloc(count * sizeof(*descs));
+        if (!descs) return -ENOMEM;
+    }
+    for (size_t i = 0; i < count; ++i)
+        descs[i] = (struct uz_update_desc){
+            .fake_addr = (uintptr_t)updates[i].image,
+            .index = updates[i].index,
+            .offset = updates[i].offset,
+            .length = updates[i].length,
+            .reserved = 0,
+        };
+    urov_request_init(&q, UROV_Z_SET_PAGES);
+    q.session = 1;
+    q.expected_generation = expected_generation;
+    q.page_count = (uint32_t)count;
+    q.page_stride = sizeof(*descs);
+    q.pages_addr = (uintptr_t)descs & UINT64_C(0x00ffffffffffffff);
+    ret = call_status(client, &q, out);
+    if (descs != local) free(descs);
+    return ret;
 }
 
 int urov_set_inline(const struct urov_client *client, uint64_t expected_generation,

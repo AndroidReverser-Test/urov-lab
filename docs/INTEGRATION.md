@@ -16,7 +16,7 @@
 | 取指与数据读取 | ap_arm_pages、uz_abort_before | 清除叶子 PTE_USER/AP[1] 并刷新 TLB；取指执行真实代码，支持的 EL0 数据读取产生权限异常 |
 | 指令模拟 | decode.c、emulate.c、uz_emulate_load | 解码 A64 load、按影像拼接数据，更新 GPR/FPSIMD、writeback 和 PC；不支持的指令不是成功 |
 | 内核辅助读取 | uz_kread_after、GUP/PIN/process-vm 回调 | 替换相关读取缓冲区/页面，使 process_vm_readv、proc-mem 也取得注册影像 |
-| 并发生命周期 | readers.h、release_session、copy_mm/映射回调 | 双 epoch 读者计数保护影像更新和回收；跟踪 fork、映射变化；注销恢复页权限并排空读者 |
+| 并发生命周期 | readers.h、release_session、copy_mm/映射回调 | 页锁保护影像读取与 SET 发布；双 epoch 保护索引复用和会话回收；跟踪 fork、映射变化；注销恢复页权限并排空读者 |
 | SO 加载 | module/kclf/ | 4 个请求槽，核对 task/mm；优先由准备 worker 借用目标 mm 和凭据，再用 task_work 重定向 EL0；manual 支持共享文件包络、PT_TLS/TLSDESC、依赖闭包和重定位，linker 调用 bionic loader |
 
 UROV 不修改函数指令。Dobby 修改真实入口，payload 在 hook **之前**保存十个原页，之后一次 REGISTER 十个描述符。CRC 数据读取取得原影像，函数执行仍进入 hook。UROV 在 REGISTER 时另存的真实快照已经包含 patch，用于真实页语义与指令读取。

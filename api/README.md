@@ -50,6 +50,7 @@ adb shell /data/local/tmp/urov-query $MODULE_KEY
 | `urov_register_pages` | 注册页描述符数组；数据来自 `image`，`length=0` 表示完整运行时页 |
 | `urov_register_inline` | 注册单页中的 8/16/24/32 字节覆盖窗口 |
 | `urov_set_page` | 更新原始输入数组中 `index` 对应的页，必须给出当前 generation |
+| `urov_set_pages` | 一次更新最多 256 个不同页；所有输入先校验和暂存，成功只增加一次 generation；需 `UROV_Z_CAP_SET_PAGES` |
 | `urov_set_inline` | 更新单页会话的原覆盖窗口；长度必须与注册时一致 |
 | `urov_get_status` | 查询调用者会话，包括 generation、页数、armed 页数和计数器 |
 | `urov_deactivate` | 注销当前地址空间的会话；已经 inactive 时幂等成功 |
@@ -113,6 +114,32 @@ struct urov_status result;
 int ret = urov_register_pages(&client, pages, 2, &result);
 /* 成功后 urov_set_page 的 index 仍对应输入顺序，即使 base 没有排序。 */
 ```
+
+批量更新是 ABI v1 的可选扩展，原有请求结构和已有操作不变。先通过
+`urov_query` 检查 `UROV_Z_CAP_SET_PAGES`；旧模块不支持操作 7，返回 `-EINVAL`。
+批量接口自身不额外发起 QUERY，也不自动降级成多次 SET_PAGE，避免改变失败语义。
+
+```c
+struct urov_update updates[2] = {
+    { .index = 1, .offset = 128, .image = image1, .length = 16 },
+    { .index = 0, .offset = 0, .image = image0, .length = 0 }
+};
+int ret = urov_set_pages(&client, updates, 2, result.generation, &result);
+```
+
+`count` 必须为 1–256 且不超过已注册页数，同批 index 不得重复；`length=0`
+表示完整运行时页，此时 offset 必须为 0。描述符可逆序，index 仍对应注册输入顺序。
+模块在发布任何一页之前完成全批校验和源数据暂存。重复或非法 index 返回 `-EINVAL`，
+退役或已移除页返回 `-ESTALE`，generation 不匹配返回 `-EAGAIN`，无法读取有效用户地址
+中的源数据返回 `-EFAULT`；这些校验或暂存失败不发布任何页，也不推进 generation。
+同批的源可指向其他受管页，按既有 SET_PAGE 的真实内存读取规则统一暂存。
+
+成功发布仍按页进行：单页复制不会撕裂，但不保证跨页读者只看到全旧或全新批次。
+成功后 generation 仅增加一次。最终响应 copy-out 失败仍可能发生在提交之后，
+因此 `-EFAULT` 不能直接视为回滚，调用方必须查询状态；输出对象在 API 失败时保持不变。
+最多 16 项描述符使用栈缓冲，更大的批次分配临时描述符，所有输入仅在调用期间借用。
+
+本轮批量 API 的实机一致性、失败回滚及 1/16/64 页计时见 [非 KCLF 优化记录](../docs/non-kclf-optimization-2026-12-03.zh-CN.md)。多页批量省去重复 syscall/MAC/响应，单页继续使用 `urov_set_page` 通常更省开销。
 
 ## 与 Dobby hook 联合使用的限制
 

@@ -51,6 +51,13 @@ struct urov_page {
     uint32_t length;   /* 0 means a full runtime page, with offset == 0 */
 };
 
+struct urov_update {
+    uint32_t index;   /* original REGISTER input index; unique within a batch */
+    uint32_t offset;
+    const void *image;
+    uint32_t length;  /* 0 means a full runtime page, with offset == 0 */
+};
+
 /* All int-returning calls return 0 or a negative errno. They do not retry:
  * EBUSY and EAGAIN remain visible to the caller. Output objects are unchanged
  * on failure. EFAULT on final copy-out can follow a committed operation;
@@ -70,6 +77,14 @@ int urov_register_inline(const struct urov_client *client, const void *base,
 int urov_set_page(const struct urov_client *client, uint32_t index,
                   uint64_t expected_generation, uint32_t offset,
                   const void *image, uint32_t length, struct urov_status *out);
+/* Requires UROV_Z_CAP_SET_PAGES. Validate and stage all inputs before any
+ * publication; success increments generation once. Each page is coherent,
+ * but readers of different pages may observe different publication stages.
+ * count must be 1..UROV_Z_MAX_UPDATES and no larger than the session page count.
+ * A final reply-copy EFAULT may follow a committed batch, as for SET_PAGE. */
+int urov_set_pages(const struct urov_client *client,
+                   const struct urov_update *updates, size_t count,
+                   uint64_t expected_generation, struct urov_status *out);
 int urov_set_inline(const struct urov_client *client, uint64_t expected_generation,
                     const void *bytes, size_t length, struct urov_status *out);
 int urov_deactivate(const struct urov_client *client);

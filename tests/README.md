@@ -1,5 +1,56 @@
 # 读取路径优化回归
 
+## 2026-12-03 SET、readv 与 Dobby
+
+本轮保留 KCLF 源码。先构建默认 KPM、API、测试和集成库，更新 KPM 使用受控重启。以下设备测试要求默认 RX、无其他活动会话；读取路径和新批量接口需要本轮默认模块。
+
+```powershell
+.\build.ps1 -Ndk D:\androidSDK\ndk\26.1.10909125
+.\api\build.ps1 -Ndk D:\androidSDK\ndk\26.1.10909125
+.\tests\build.ps1 -Ndk D:\androidSDK\ndk\26.1.10909125
+.\integration\build.ps1 -Sdk D:\androidSDK -Ndk D:\androidSDK\ndk\26.1.10909125
+adb push out/tests/throughput-device /data/local/tmp/urov-throughput-device
+adb push out/tests/batch-device /data/local/tmp/urov-batch-device
+adb push out/integration/native/dobby-patch-device /data/local/tmp/urov-dobby-patch-device
+adb shell chmod 755 /data/local/tmp/urov-throughput-device /data/local/tmp/urov-batch-device /data/local/tmp/urov-dobby-patch-device
+adb shell /data/local/tmp/urov-throughput-device --bench
+adb shell /data/local/tmp/urov-batch-device
+adb shell taskset 40 /data/local/tmp/urov-batch-device --bench
+adb shell /data/local/tmp/urov-dobby-patch-device
+```
+
+`throughput-device` 测 1/2/4/8 线程同页/不同页直接读取、SET 8 B/整页的 P50/P95/P99，以及无关进程的 native readv。线程按调用者 affinity 轮流绑定 CPU，吞吐计入全部线程完成；SET writer 未绑定且频率未锁定。`--direct`、`--set`、`--native` 可独立选择路径，`--check` 缩短运行。前后对比必须冻结同一个测试 ELF；本次使用的冻结文件、旧/新 KPM hash 和调频限制见审计。80 线程不保证同时占满 64 个槽，旧版未出现 EBUSY 的单次运行也不能证明没有槽污染问题。
+
+`batch-device` 覆盖 256 页逆序更新、校验和源读取失败不发布、generation、length=0、退役/unmap、fork 与交叉真实源。四读者由 barrier 启动，writer 等全部首轮完成，并每 20 批等待各 reader heartbeat 推进，保留所有三通道一致性断言；`--concurrent` 单独运行此项。`--bench` 预热至少 100 ms，交替比较 1/16/64 页串行与批量更新，各 128 样本。批量 SET 不保证跨页读事务。
+
+`mm-index-test` 直接测试生产 mm 集合，`page-index-test` 增加 10,000 次增量更新差分及并发发布；`dobby-allocator-test`、`dobby-patch-test` 使用生产实现与可控 VM/权限替身验证 4K/16K 边界及失败传播。`dobby-patch-device` 链接真实 Dobby 库，检查 128 轮指令更新后的执行值与 RX 权限，再对比同页 16 处 patch 的逐次/批量开销。该新接口需要调用者隔离执行，不自动批量化现有 DobbyHook。
+
+`host_compat.sh` 运行新增模型的 ASan/UBSan。WSL 的两个并发索引测试也可运行 TSan：
+
+```bash
+cc -std=gnu11 -O1 -g -Wall -Wextra -Werror -fsanitize=thread -pthread tests/page_index_test.c -o out/page-index-tsan
+setarch x86_64 -R out/page-index-tsan
+cc -std=gnu11 -O1 -g -Wall -Wextra -Werror -fsanitize=thread -pthread tests/mm_index_test.c -o out/mm-index-tsan
+setarch x86_64 -R out/mm-index-tsan
+```
+
+本轮最终主机、设备专项、73 项 App 和 manual/linker 各三轮均通过，16K 仅有模型和 ELF 验证。具体收益、撤回的计数器分片试验及独立 GUP/fork 副本的保留原因见 [非 KCLF 优化记录](../docs/non-kclf-optimization-2026-12-03.zh-CN.md)。
+
+## 2026-12-02 热路径、退役取指与子索引
+
+`tests/build.ps1` 新增 `hotpath-device`。默认 RX、无其他活动会话时运行：
+
+```powershell
+adb push out/tests/hotpath-device /data/local/tmp/urov-hotpath-device
+adb shell chmod 755 /data/local/tmp/urov-hotpath-device
+adb shell /data/local/tmp/urov-hotpath-device
+adb shell taskset 40 /data/local/tmp/urov-hotpath-device --bench
+```
+
+默认模式验证 owner/child 经 mprotect 或 proc mem 退役代码页后，修改的 LDRH 不能被旧 LDRB 快照替代；64 个逆序描述符的 SET/move/fork/三通道读取；四子进程共 320 次移动与父进程 80 次 SET。`--retired` 单独运行四个取指负例，旧版会返回 0x61 而非 0x6161。`--bench` 独立测 1/16/256 页的 owner/child 短/长指令回溯，每路径预热 100 ms，再计时 11 × 8192 次，去掉前两轮。
+
+`page-index-test` 现在同时验证生产 owner/child 索引与 epoch，覆盖四个 mm 的相同 VA 和 10,000 次并发发布；`perf-device` 增加子进程 proc 写入 COW 指令后负向证明缓存失效的回归。详细测量口径、配额失败回滚与完整结果见 [热路径审计](../docs/hotpath-audit-2026-12-02.zh-CN.md)。
+
 ## 2026-12-01 统一读取模拟
 
 `tests/build.ps1` 同时构建 `load-test` 和 `load-device`。前者直接编译生产解码/提交代码，覆盖 literal、宽度/符号、SP/ZR、保留位、TBI、CPU 特性和对齐、地址溢出、exclusive/RMW 分类和 100 万随机编码；Linux/WSL 的 `host_compat.sh` 使用 ASan/UBSan 运行同一测试。最终为 1,199,300 项检查。
@@ -90,7 +141,8 @@ BTF 文件不随源码分发。无文件时仍可运行合成 ABI、allocator、
 adb push out/tests/pt-leaf-test /data/local/tmp/pt-leaf-test
 adb shell chmod 755 /data/local/tmp/pt-leaf-test
 adb shell /data/local/tmp/pt-leaf-test
-python tests/check_elf.py 'out/tests/*' 'out/integration/native/lib*.so' out/integration/native/relro-test out/app/lib/arm64-v8a/liburovz.so out/app/urovz-query out/app/compat-check 'out/api/*.so' out/api/urov-query
+$elfInputs = @(Get-ChildItem out/tests -File | Where-Object { !$_.Extension } | ForEach-Object FullName)
+python tests/check_elf.py @elfInputs 'out/integration/native/lib*.so' out/integration/native/relro-test out/integration/native/dobby-memfd-test out/integration/native/dobby-patch-device out/app/lib/arm64-v8a/liburovz.so out/app/urovz-query out/app/compat-check 'out/api/*.so' out/api/urov-query
 ```
 
 `check_elf.py` 只需 Python 标准库，检查 ELF64/AArch64、16K LOAD 对齐、4K 和 16K 下 RELRO 区域完整映射、与可变/可执行数据隔离。会拒绝旧 `common-page-size=16384` 在本仓库 NDK r26 产物中产生的 RELRO 尾部空洞；不能用单纯的 LOAD 对齐检查代替它。检查的是链接后的工具/SO，不接受 relocatable KPM 或静态库。

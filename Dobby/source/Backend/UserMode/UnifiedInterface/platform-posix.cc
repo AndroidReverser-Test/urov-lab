@@ -125,7 +125,8 @@ static int GetProtectionFromMemoryPermission(MemoryPermission access) {
 }
 
 int OSMemory::PageSize() {
-  return static_cast<int>(sysconf(_SC_PAGESIZE));
+  static const int page_size = static_cast<int>(sysconf(_SC_PAGESIZE));
+  return page_size;
 }
 
 void *OSMemory::Allocate(size_t size, MemoryPermission access) {

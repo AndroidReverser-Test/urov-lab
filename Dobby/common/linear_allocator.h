@@ -47,13 +47,15 @@ struct simple_linear_allocator_t {
 
   uint8_t *alloc(uint32_t in_size, uint32_t in_alignment = 0) {
     auto alignment = in_alignment ? in_alignment : builtin_alignment;
-    uint32_t gap_size = ALIGN_CEIL((uintptr_t)cursor(), alignment) - (uintptr_t)cursor();
-    size += gap_size;
-
-    if (size + in_size > capacity) {
+    if (!alignment || (alignment & (alignment - 1)) || size > capacity)
       return nullptr;
-    }
+    const uint32_t gap_size = (0 - (uintptr_t)cursor()) & (alignment - 1);
+    const uint32_t remaining = capacity - size;
+    // A failed probe must not consume padding or overflow the capacity check.
+    if (gap_size > remaining || in_size > remaining - gap_size)
+      return nullptr;
 
+    size += gap_size;
     auto data = cursor();
     // DEBUG_LOG("alloc: %p - %p", data, in_size);
 

@@ -9,29 +9,6 @@
 #define MB (1024uLL * KB)
 #define GB (1024uLL * MB)
 
-// memmem impl
-inline void *memmem_impl(const void *haystack, size_t haystacklen, const void *needle, size_t needlelen) {
-  if (!haystack || !needle) {
-    return (void *)haystack;
-  } else {
-    const char *h = (const char *)haystack;
-    const char *n = (const char *)needle;
-    size_t l = needlelen;
-    const char *r = h;
-    while (l && (l <= haystacklen)) {
-      if (*n++ != *h++) {
-        r = h;
-        n = (const char *)needle;
-        l = needlelen;
-      } else {
-        --l;
-      }
-      --haystacklen;
-    }
-    return l ? nullptr : (void *)r;
-  }
-}
-
 inline dobby_alloc_near_code_callback_t custom_alloc_near_code_handler = nullptr;
 PUBLIC inline void dobby_register_alloc_near_code_callback(dobby_alloc_near_code_callback_t handler) {
   features::apple::arm64e_pac_strip_and_sign(handler);
@@ -44,79 +21,119 @@ struct NearMemoryAllocator {
 
   inline static NearMemoryAllocator *Shared();
 
+  static MemRange searchRange(addr_t pos, size_t range) {
+    const addr_t start = pos > range ? pos - range : 0;
+    const addr_t end = range > UINTPTR_MAX - pos ? UINTPTR_MAX : pos + range;
+    return {start, end - start};
+  }
+
+  static MemBlock allocFromPage(simple_linear_allocator_t *allocator,
+                               uint32_t in_size, const MemRange &search_range) {
+    if (allocator->size > allocator->capacity)
+      return {};
+    const addr_t cursor = (addr_t)allocator->cursor();
+    addr_t start = cursor > search_range.addr() ? cursor : search_range.addr();
+    const uint32_t alignment = allocator->builtin_alignment;
+    if (!alignment || (alignment & (alignment - 1)))
+      return {};
+    const addr_t padding = (0 - start) & (alignment - 1);
+    if (padding > UINTPTR_MAX - start)
+      return {};
+    start += padding;
+    if (start > search_range.end() || in_size > search_range.end() - start)
+      return {};
+    const addr_t gap = start - cursor;
+    const uint32_t remaining = allocator->capacity - allocator->size;
+    if (gap > remaining || in_size > remaining - gap)
+      return {};
+    // Reserve the gap and payload in one checked operation. Testing the raw
+    // intersection before alignment can otherwise return an out-of-range block.
+    auto result = allocator->alloc((uint32_t)gap + in_size, 1);
+    return result ? MemBlock((addr_t)result + gap, in_size) : MemBlock{};
+  }
+
   MemBlock allocNearCodeBlock(uint32_t in_size, addr_t pos, size_t range) {
     if (custom_alloc_near_code_handler) {
       auto addr = custom_alloc_near_code_handler(in_size, pos, range);
       if (addr)
         return {addr, in_size};
     } else {
-      auto search_range = MemRange(pos - range, range * 2);
+      auto search_range = searchRange(pos, range);
       return allocNearBlock(in_size, search_range, true);
     }
     return {};
   }
 
   MemBlock allocNearDataBlock(uint32_t in_size, addr_t pos, size_t range) {
-    auto search_range = MemRange(pos - range, range * 2);
+    auto search_range = searchRange(pos, range);
     return allocNearBlock(in_size, search_range, false);
   }
 
   MemBlock allocNearBlock(uint32_t in_size, MemRange search_range, bool is_exec = true) {
+    const int page_size = OSMemory::PageSize();
+    if (!in_size || page_size <= 0 || in_size > (uint32_t)page_size || search_range.size < in_size ||
+        search_range.size > UINTPTR_MAX - search_range.addr())
+      return {};
     // step-1: search from allocators first
-    auto allocators = is_exec ? code_page_allocators : data_page_allocators;
-    for (auto allocator : allocators) {
-      auto cursor = allocator->cursor();
-      auto unused_size = allocator->capacity - allocator->size;
-      auto unused_range = MemRange((addr_t)cursor, unused_size);
-      auto intersect = search_range.intersect(unused_range);
-      if (intersect.size < in_size)
-        continue;
-
-      auto gap_size = intersect.addr() - (addr_t)cursor;
-      if (gap_size) {
-        allocator->alloc(gap_size);
-      }
-
-      auto result = allocator->alloc(in_size);
-      DEBUG_LOG("step-1 allocator: %p, size: %d", (void *)result, in_size);
-      return {(addr_t)result, (size_t)in_size};
+    auto &allocators = is_exec ? code_page_allocators : data_page_allocators;
+    for (size_t i = allocators.size(); i != 0; --i) {
+      auto result = allocFromPage(allocators[i - 1], in_size, search_range);
+      if (result.addr())
+        return result;
     }
 
     // step-2: search from unused page between regions
     auto regions = ProcessRuntime::getMemoryLayout();
     for (int i = 0; i < regions.size(); ++i) {
       auto *region = &regions[i];
-      auto *prev_region = i > 0 ? &regions[i - 1] : nullptr;
       auto *next_region = i < regions.size() - 1 ? &regions[i + 1] : nullptr;
       if (!next_region)
         break;
 
       auto unused_region_start = region->end();
+      if (next_region->addr() <= unused_region_start)
+        continue;
       auto unused_region_size = next_region->addr() - region->end();
       MemRegion unused_region(unused_region_start, unused_region_size, kNoAccess);
       auto intersect = search_range.intersect(unused_region);
       if (intersect.size < in_size)
         continue;
 
-      auto unused_page = (void *)ALIGN_FLOOR(intersect.addr(), OSMemory::PageSize());
+      addr_t first = ALIGN_CEIL(intersect.addr(), 8);
+      if (first < intersect.addr())
+        continue;
+      addr_t page_addr = ALIGN_FLOOR(first, page_size);
+      if (in_size > (size_t)page_size - (first - page_addr)) {
+        first = ALIGN_CEIL(first, page_size);
+        page_addr = first;
+      }
+      if (first < intersect.addr() || first > intersect.end() ||
+          in_size > intersect.end() - first || page_addr < unused_region_start ||
+          page_addr > next_region->addr() || (size_t)page_size > next_region->addr() - page_addr)
+        continue;
+      auto unused_page = (void *)page_addr;
       {
-        auto page = OSMemory::Allocate(OSMemory::PageSize(), kNoAccess, unused_page);
+        auto page = OSMemory::Allocate(page_size, kNoAccess, unused_page);
         if (page != unused_page) {
-          return {};
+          if (page)
+            OSMemory::Free(page, page_size);
+          continue;
         }
-        if (!OSMemory::SetPermission(page, OSMemory::PageSize(), is_exec ? kReadExecute : kReadWrite)) {
-          OSMemory::Free(page, OSMemory::PageSize());
+        if (!OSMemory::SetPermission(page, page_size, is_exec ? kReadExecute : kReadWrite)) {
+          OSMemory::Free(page, page_size);
           return {};
         }
         DEBUG_LOG("step-2 unused page: %p", unused_page);
-        auto page_allocator = new simple_linear_allocator_t((uint8_t *)unused_page, OSMemory::PageSize());
-        if (is_exec)
-          code_page_allocators.push_back(page_allocator);
-        else
-          data_page_allocators.push_back(page_allocator);
+        auto page_allocator = new simple_linear_allocator_t((uint8_t *)unused_page, page_size);
+        auto result = allocFromPage(page_allocator, in_size, search_range);
+        if (!result.addr()) {
+          OSMemory::Free(page, page_size);
+          delete page_allocator;
+          return {};
+        }
+        allocators.push_back(page_allocator);
+        return result;
       }
-      // should be fallthrough to step-1 allocator
-      return allocNearBlock(in_size, search_range, is_exec);
     }
 
     // step-3 for exec only
@@ -125,7 +142,6 @@ struct NearMemoryAllocator {
     }
 
     // step-3: search unused code gap in regions
-    const uint8_t invalid_code_seq[0x1000] = {0};
     for (int i = 0; i < regions.size(); ++i) {
       auto *region = &regions[i];
       if (!(region->perm & MEM_PERM_X))
@@ -135,17 +151,18 @@ struct NearMemoryAllocator {
       if (intersect.size < in_size)
         continue;
 
-      auto search_start = intersect.addr();
-      auto search_size = intersect.size;
-
-      auto alignmemt = 4;
-      auto unused_code_gap =
-          memmem_impl((void *)search_start, search_size, invalid_code_seq, in_size + (alignmemt - 1));
-      if (!unused_code_gap)
-        continue;
-      unused_code_gap = (void *)ALIGN_CEIL(unused_code_gap, alignmemt);
-      DEBUG_LOG("step-3 unused code gap: %p, size: %d", unused_code_gap, in_size);
-      return {(addr_t)unused_code_gap, (size_t)in_size};
+      // Scan aligned zero runs without clearing a page-sized needle on the
+      // stack. The old fixed 4K needle could also be overread on 16K systems.
+      addr_t candidate = ALIGN_CEIL(intersect.addr(), 4);
+      while (candidate >= intersect.addr() && candidate <= intersect.end() &&
+             in_size <= intersect.end() - candidate) {
+        uint32_t zero = 0;
+        while (zero < in_size && !((const uint8_t *)candidate)[zero])
+          ++zero;
+        if (zero == in_size)
+          return {candidate, in_size};
+        candidate = ALIGN_CEIL(candidate + zero + 1, 4);
+      }
     }
 
     return {};

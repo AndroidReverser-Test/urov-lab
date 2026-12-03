@@ -24,6 +24,8 @@
 #include "runtime_compat.h"
 #include "readers.h"
 #include "page_index.h"
+#include "shadow_index.h"
+#include "mm_index.h"
 #include "short_lock.h"
 #include "buffer_budget.h"
 #include "window.h"
@@ -183,7 +185,7 @@ _Static_assert(sizeof(struct uz_fpstate) == UZ_FPSIMD_BYTES, "FPSIMD image size"
 /* A negative proof is reusable only if ALL words it inspected still match.
  * Existing hooks do not provide a complete native-code epoch (ptrace, shared
  * aliases and external writers are examples), so do not trust a PC/opcode or
- * image generation alone. This bounded owner-only memo validates whole pages
+ * image generation alone. This bounded per-mm memo validates whole pages
  * on each hit, including an unreadable boundary when that ended the scan.
  * It stores no page/VMA pointers and no register-dependent positive plans.
  * Eight non-waiting leases allow concurrent readers; busy/allocation failure
@@ -259,14 +261,18 @@ typedef void (*copy_highpage_t)(void *to, void *from);
 typedef void *(*vmalloc_to_page_t)(const void *addr);
 
 /* Readers access only the immutable snapshot or the published image. SET
- * builds into spare, then waits for readers of the previous image before
- * making that image the new spare. */
+ * builds into spare and swaps the two views while holding image_lock. Every
+ * consumer copies from the selected view while holding that same lock, so the
+ * old image can be reused immediately after the swap; no reader epoch is
+ * needed for this per-page buffer lifetime. */
 struct uz_page {
     struct uz_short_lock image_lock;
     uint64_t base;
     uint8_t *image;
     uint8_t *snapshot;
     uint8_t *spare;
+    /* Stable vmalloc backing pages, resolved once outside the read locks. */
+    void *image_page, *spare_page, *snapshot_page;
     /* Deferred native replay (an undecodable store, e.g. an SVE/SME or
      * single-lane SIMD store): the live bytes before the store and the bytes
      * observed after it.  Both are private kernel pages, never mapped into the
@@ -312,22 +318,16 @@ struct uz_session {
     uint64_t failures;
     uint64_t llsc;      /* LL/SC stores completed by the AP bridge */
     struct uz_page *pages;     /* stable slots: never move a live descriptor */
+    uint32_t *descriptor_slots; /* immutable caller-index -> stable slot map */
     struct uz_page_index *index;
     struct uz_page_index *index_spare;
     uint8_t *arena;            /* image, spare and snapshot for each page */
     uint32_t page_count;
 };
 
-/* A forked child gets its own COW copy of every registered page.  Reads are
- * served from the owner's image until the child writes; the first child write
- * allocates one private image page so the child's bytes never leak into the
- * parent's image (and vice versa).
- *
- * 2.17.0 snapshots the image at fork time (copy_mm) instead of at the child's
- * first write, so an owner SET after the fork can no longer change what the
- * child observes.  The pool is sized from the registered page count when the
- * session is created; a child that finds no free slot keeps the owner image
- * (fail closed, no new bytes). */
+/* Fork snapshots both views before the child can run. Children never borrow
+ * the owner's current image: later SETs, COW writes and mapping changes are
+ * independent. Clone admission reserves room in the preallocated pool. */
 struct uz_shadow {
     void *mm;
     void *mm_ref;       /* one get_task_mm reference per child, first slot only */
@@ -338,15 +338,18 @@ struct uz_shadow {
 #define UZ_SHADOW_CAP 4096U
 #define UZ_SHADOW_BYTES_MAX (UINT64_C(16) << 20)
 
-static struct uz_session g_sess;
+static struct uz_session g_sess __attribute__((aligned(128)));
 static struct uz_shadow *g_shadow;
+static struct uz_shadow_index *g_shadow_index, *g_shadow_index_spare;
 static uint8_t *g_shadow_arena;
 static uint32_t g_shadow_max;
 static uint32_t g_shadow_used;
+static uintptr_t *g_child_mms;
+static uint32_t g_child_mm_capacity;
 static struct uz_layout g_layout;
 static uint8_t g_selftest_ws[UROV_Z_PAGE];
 static int g_state;
-static uint64_t g_readers = UZ_READER_CLOSED;
+static uint64_t g_readers __attribute__((aligned(128))) = UZ_READER_CLOSED;
 static void *g_owner;
 static int g_ctrl_busy;
 static int g_ready;
@@ -393,6 +396,7 @@ struct uz_readv_rec {
     uint64_t reader;
 };
 static struct uz_readv_rec g_readv_slot[UZ_READV_SLOTS];
+static uint64_t g_readv_mask;
 static uint32_t g_max_pages = UROV_Z_MAX_PAGES;
 static uint64_t g_max_image_bytes = UINT64_C(8) << 20;
 static uint32_t g_caps;
@@ -461,12 +465,16 @@ static int g_kread_hooked;
  * kernel-read hook must never rewrite the module's own snapshot/image reads. */
 #define UZ_INTERNAL_SLOTS 64U
 static void *g_internal_access[UZ_INTERNAL_SLOTS];
+static uint64_t g_internal_mask;
 
 static int uz_internal_current(void)
 {
-    unsigned i;
-    for (i = 0; i < UZ_INTERNAL_SLOTS; ++i)
+    uint64_t mask = __atomic_load_n(&g_internal_mask, __ATOMIC_ACQUIRE);
+    while (mask) {
+        unsigned i = (unsigned)__builtin_ctzll(mask);
         if (__atomic_load_n(&g_internal_access[i], __ATOMIC_ACQUIRE) == current) return 1;
+        mask &= mask - 1;
+    }
     return 0;
 }
 /* FPSIMD state can only be driven when both kernel helpers resolved and BTF
@@ -577,10 +585,15 @@ static int uz_access_vm(void *mm, unsigned long addr, void *buf,
                                          __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) break;
     }
     if (slot == UZ_INTERNAL_SLOTS) return -EBUSY;
+    __atomic_fetch_or(&g_internal_mask, UINT64_C(1) << slot, __ATOMIC_RELEASE);
     if (f_access_vm) ret = f_access_vm(mm, addr, buf, len, flags);
     /* Old public access_remote_vm() supplies a NULL task to this variant.
      * Passing current here would associate a foreign mm with the unload task. */
     else ret = f_access_vm_task(0, mm, addr, buf, len, flags);
+    /* Clear the bit before releasing the slot, so a new claimant cannot have
+     * its publication erased by this caller's cleanup. Nested calls own
+     * separate slots and remain visible until their own native call returns. */
+    __atomic_fetch_and(&g_internal_mask, ~(UINT64_C(1) << slot), __ATOMIC_RELEASE);
     __atomic_store_n(&g_internal_access[slot], 0, __ATOMIC_RELEASE);
     return ret;
 }
@@ -743,8 +756,9 @@ static uint64_t session_get_any(void)
     return ref;
 }
 
-/* Do not spin on a preempted reader, or proceed after a timeout. Only the
- * inactive epoch is drained during a SET, so continuous reads can proceed. */
+/* Do not spin on a preempted reader, or proceed after a timeout. Index reuse
+ * drains the inactive epoch; teardown closes and drains both epochs. SET
+ * serializes image publication with the page lock and needs no epoch drain. */
 static void drain_readers(uint64_t mask)
 {
     while (__atomic_load_n(&g_readers, __ATOMIC_ACQUIRE) & mask)
@@ -767,13 +781,11 @@ static struct uz_page *page_find(uint64_t page)
 
 static struct uz_page *page_by_index(uint32_t index)
 {
-    uint32_t i;
+    struct uz_page *p;
 
-    for (i = 0; i < g_sess.page_count; ++i)
-        if (g_sess.pages[i].index == index &&
-            !__atomic_load_n(&g_sess.pages[i].gone, __ATOMIC_ACQUIRE))
-            return &g_sess.pages[i];
-    return 0;
+    if (index >= g_sess.page_count) return 0;
+    p = &g_sess.pages[g_sess.descriptor_slots[index]];
+    return __atomic_load_n(&p->gone, __ATOMIC_ACQUIRE) ? 0 : p;
 }
 
 /* A leaf PTE that only this module produces: present, without EL0 data
@@ -966,25 +978,30 @@ out:
 
 static struct uz_readv_rec *uz_readv_rec_find(void *task, int create)
 {
-    uint32_t i;
-
-    for (i = 0; i < UZ_READV_SLOTS; ++i) {
+    uint32_t i, start;
+    uint64_t mask = __atomic_load_n(&g_readv_mask, __ATOMIC_ACQUIRE);
+    while (mask) {
+        i = (uint32_t)__builtin_ctzll(mask);
         struct uz_readv_rec *r = &g_readv_slot[i];
-
-        if (__atomic_load_n(&r->active, __ATOMIC_ACQUIRE) == 2U && r->task == task) return r;
+        if (__atomic_load_n(&r->active, __ATOMIC_ACQUIRE) == 2U &&
+            __atomic_load_n(&r->task, __ATOMIC_RELAXED) == task) return r;
+        mask &= mask - 1;
     }
     if (!create) return 0;
+    start = uz_mm_index_hash((uintptr_t)task) & (UZ_READV_SLOTS - 1U);
     for (i = 0; i < UZ_READV_SLOTS; ++i) {
-        struct uz_readv_rec *r = &g_readv_slot[i];
+        uint32_t slot = (start + i) & (UZ_READV_SLOTS - 1U);
+        struct uz_readv_rec *r = &g_readv_slot[slot];
         uint32_t expect = 0;
 
         if (!__atomic_load_n(&r->active, __ATOMIC_ACQUIRE) &&
             __atomic_compare_exchange_n(&r->active, &expect, 1, 0,
                                         __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-            r->task = task;
+            __atomic_store_n(&r->task, task, __ATOMIC_RELAXED);
             r->allow = 1;
             r->reader = 0;
             __atomic_store_n(&r->active, 2, __ATOMIC_RELEASE);
+            __atomic_fetch_or(&g_readv_mask, UINT64_C(1) << slot, __ATOMIC_RELEASE);
             return r;
         }
     }
@@ -992,14 +1009,14 @@ static struct uz_readv_rec *uz_readv_rec_find(void *task, int create)
     return 0;
 }
 
-static void uz_readv_rec_clear(void *task)
+static void uz_readv_rec_clear(struct uz_readv_rec *r)
 {
-    struct uz_readv_rec *r = uz_readv_rec_find(task, 0);
-
     if (!r) return;
     uint64_t ref = r->reader;
+    unsigned slot = (unsigned)(r - g_readv_slot);
     r->reader = 0;
-    r->task = 0;
+    __atomic_fetch_and(&g_readv_mask, ~(UINT64_C(1) << slot), __ATOMIC_RELEASE);
+    __atomic_store_n(&r->task, 0, __ATOMIC_RELAXED);
     r->allow = 0;
     __atomic_store_n(&r->active, 0, __ATOMIC_RELEASE);
     if (ref) uz_reader_exit(&g_readers, ref);
@@ -1009,24 +1026,25 @@ static struct uz_shadow *uz_shadow_find(void *mm, uint32_t index)
 {
     uint32_t i;
 
-    for (i = 0; i < g_shadow_max; ++i)
+    for (i = 0; i < __atomic_load_n(&g_shadow_used, __ATOMIC_ACQUIRE); ++i)
         if (__atomic_load_n(&g_shadow[i].used, __ATOMIC_ACQUIRE) == 1 &&
             g_shadow[i].mm == mm && g_shadow[i].page.index == index)
             return &g_shadow[i];
     return 0;
 }
 
-static struct uz_shadow *uz_shadow_get(void *mm, uint32_t index)
+/* Only copy_mm creates slots, under the clone/control transaction and before
+ * the child runs. Slots are appended and retained until session teardown. */
+static struct uz_shadow *uz_shadow_create(void *mm, uint32_t index)
 {
-    struct uz_shadow *sh = uz_shadow_find(mm, index);
+    struct uz_shadow *sh;
     struct uz_page *p;
     uint32_t i;
 
-    if (sh || !mm || mm == g_sess.mm || !g_shadow_arena || !g_shadow_max)
-        return sh;
+    if (!mm || mm == g_sess.mm || !g_shadow_arena || !g_shadow_max) return 0;
     p = page_by_index(index);
     if (!p) return 0;
-    for (i = 0; i < g_shadow_max; ++i) {
+    for (i = __atomic_load_n(&g_shadow_used, __ATOMIC_ACQUIRE); i < g_shadow_max; ++i) {
         uint32_t unused = 0;
         if (__atomic_compare_exchange_n(&g_shadow[i].used, &unused, 2, 0,
                                          __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) break;
@@ -1035,6 +1053,10 @@ static struct uz_shadow *uz_shadow_get(void *mm, uint32_t index)
     sh = &g_shadow[i];
     sh->page.image = g_shadow_arena + 2ULL * (uint64_t)i * g_page_size;
     sh->page.snapshot = sh->page.image + g_page_size;
+    if (f_vmalloc && f_vmalloc_to_page) {
+        sh->page.image_page = f_vmalloc_to_page(sh->page.image);
+        sh->page.snapshot_page = f_vmalloc_to_page(sh->page.snapshot);
+    }
     {
         struct uz_image_guard guard = uz_image_lock(p);
         memcpy(sh->page.image, p->image, g_page_size);
@@ -1056,8 +1078,38 @@ static struct uz_shadow *uz_shadow_get(void *mm, uint32_t index)
     sh->page.file_page = p->file_page;
     sh->mm = mm;
     __atomic_store_n(&sh->used, 1, __ATOMIC_RELEASE);
-    __atomic_add_fetch(&g_shadow_used, 1, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&g_shadow_used, 1, __ATOMIC_RELEASE);
+    /* One key per retained mm, including a child whose last page is retired.
+     * The table has at least twice as many slots as possible child pages. */
+    (void)uz_mm_index_insert(g_child_mms, g_child_mm_capacity, (uintptr_t)mm);
     return sh;
+}
+
+/* Caller holds the control transaction, with no reader reference of its own.
+ * Publication precedes epoch flip; the old allocation is not reused until
+ * every reader that could have observed it has left. Only one child mm changes
+ * in a mapping transaction, so preserve the other sorted runs and sort the
+ * changed run instead of rebuilding and Shell-sorting the whole pool. */
+static void uz_publish_shadow_index(void *changed_mm)
+{
+    struct uz_shadow_index *next = g_shadow_index_spare, *old = g_shadow_index;
+    uint32_t i;
+    uint32_t first;
+
+    if (!next || !changed_mm) return;
+    first = uz_shadow_index_begin_update(next, old, (uintptr_t)changed_mm);
+    for (i = 0; i < __atomic_load_n(&g_shadow_used, __ATOMIC_ACQUIRE); ++i) {
+        struct uz_shadow *sh = &g_shadow[i];
+        if (__atomic_load_n(&sh->used, __ATOMIC_ACQUIRE) != 1 ||
+            sh->mm != changed_mm || __atomic_load_n(&sh->page.gone, __ATOMIC_ACQUIRE)) continue;
+        next->keys[next->count].mm = (uintptr_t)sh->mm;
+        next->keys[next->count].base = __atomic_load_n(&sh->page.base, __ATOMIC_ACQUIRE);
+        next->keys[next->count++].slot = i;
+    }
+    uz_shadow_index_finish_update(next, old, (uintptr_t)changed_mm, first);
+    old = uz_shadow_index_publish(&g_shadow_index, next);
+    drain_readers(uz_readers_flip(&g_readers));
+    g_shadow_index_spare = old;
 }
 
 static void uz_shadow_store(struct uz_shadow *sh, unsigned off,
@@ -1066,17 +1118,11 @@ static void uz_shadow_store(struct uz_shadow *sh, unsigned off,
     page_store_bytes(&sh->page, off, bytes, len);
 }
 
-static void uz_shadow_view(struct uz_shadow *sh, unsigned off, unsigned total,
-                           uint8_t *out, int replay)
-{
-    page_view(&sh->page, off, total, out, replay);
-}
-
 static void uz_shadow_free_all(void)
 {
     uint32_t i;
     if (g_shadow && g_shadow_max) {
-        for (i = 0; i < g_shadow_max; ++i)
+        for (i = 0; i < __atomic_load_n(&g_shadow_used, __ATOMIC_ACQUIRE); ++i)
             if (g_shadow[i].mm_ref) f_mmput(g_shadow[i].mm_ref);
         memset(g_shadow, 0, (size_t)g_shadow_max * sizeof(*g_shadow));
     }
@@ -1085,44 +1131,46 @@ static void uz_shadow_free_all(void)
 
 static int uz_child_known(void *mm)
 {
-    uint32_t i;
-    for (i = 0; i < g_shadow_max; ++i)
-        if (__atomic_load_n(&g_shadow[i].used, __ATOMIC_ACQUIRE) == 1 &&
-            g_shadow[i].mm == mm) return 1;
-    return 0;
+    return uz_mm_index_find(g_child_mms, g_child_mm_capacity, (uintptr_t)mm);
 }
 
 static int uz_child_live(void)
 {
     uint32_t i;
-    for (i = 0; i < g_shadow_max; ++i)
+    for (i = 0; i < __atomic_load_n(&g_shadow_used, __ATOMIC_ACQUIRE); ++i)
         if (g_shadow[i].mm_ref && mm_has_live_user(g_shadow[i].mm_ref)) return 1;
     return 0;
 }
 
-static void page_view_mm(void *mm, struct uz_page *p, uint64_t off, unsigned total,
-                         uint8_t *out, int replay)
-{
-    struct uz_shadow *sh = mm && mm != g_sess.mm ? uz_shadow_find(mm, p->index) : 0;
-
-    if (sh) uz_shadow_view(sh, (unsigned)off, total, out, replay);
-    else page_view(p, off, total, out, replay);
-}
-
 /* Parent and child have independent stable mapping slots. Syscall gates
  * move/retire child slots, so fault resolution never walks a parent's VMA or
- * reads a VMA pointer after handle_mm_fault may have dropped its lock. */
+ * reads a VMA pointer after handle_mm_fault may have dropped its lock. The
+ * returned page already belongs to mm: use its buffers/lock directly rather
+ * than looking its index up again in the child pool. */
 static struct uz_page *uz_page_for_fault(void *mm, uint64_t addr)
 {
-    uint32_t i;
-    if (mm == g_sess.mm) return page_find(page_base(addr));
+    const struct uz_shadow_index *index;
+    uint64_t base = page_base(addr);
+    uint32_t i, slot;
+    if (mm == g_sess.mm) return page_find(base);
     if (!mm) return 0;
-    for (i = 0; i < g_shadow_max; ++i) {
+    index = __atomic_load_n(&g_shadow_index, __ATOMIC_ACQUIRE);
+    slot = uz_shadow_index_find(index, (uintptr_t)mm, base);
+    if (slot < g_shadow_max) {
+        struct uz_page *p = &g_shadow[slot].page;
+        if (!__atomic_load_n(&p->gone, __ATOMIC_ACQUIRE) &&
+            __atomic_load_n(&p->base, __ATOMIC_ACQUIRE) == base) return p;
+    }
+    /* A mapping gate can have moved a descriptor before publishing its new
+     * key. Preserve the stable-slot lookup during that short transaction;
+     * ordinary misses (including native instruction pages) are logarithmic. */
+    if (!__atomic_load_n(&g_ctrl_busy, __ATOMIC_ACQUIRE)) return 0;
+    for (i = 0; i < __atomic_load_n(&g_shadow_used, __ATOMIC_ACQUIRE); ++i) {
         struct uz_shadow *sh = &g_shadow[i];
         struct uz_page *p = &sh->page;
         if (__atomic_load_n(&sh->used, __ATOMIC_ACQUIRE) == 1 && sh->mm == mm &&
             !__atomic_load_n(&p->gone, __ATOMIC_ACQUIRE) &&
-            __atomic_load_n(&p->base, __ATOMIC_ACQUIRE) == page_base(addr)) return p;
+            __atomic_load_n(&p->base, __ATOMIC_ACQUIRE) == base) return p;
     }
     return 0;
 }
@@ -1160,12 +1208,10 @@ static void uz_shadow_store_range(void *mm, uint64_t address,
         unsigned off = (unsigned)(cur - page);
         unsigned seg = g_page_size - off;
         struct uz_page *p;
-        struct uz_shadow *sh;
 
         if (seg > len - done) seg = len - (unsigned)done;
         p = uz_page_for_fault(mm, cur);
-        sh = p ? uz_shadow_get(mm, p->index) : 0;
-        if (sh) uz_shadow_store(sh, off, bytes + done, seg);
+        if (p) page_store_bytes(p, off, bytes + done, seg);
         done += seg;
     }
 }
@@ -1197,15 +1243,15 @@ static int read_range(void *mm, uint64_t address, unsigned total, int allow_fake
             if (rc == -EAGAIN) return -EAGAIN;
             if (rc || !(vma.flags & UZ_VM_READ) ||
                 !__atomic_load_n(&p->want, __ATOMIC_ACQUIRE) ||
-                vma.file != (uint64_t)(uintptr_t)p->vma_file ||
-                (g_layout.vma_pgoff_ok && vma.pgoff +
-                 ((page_base(cur) - vma.start) >> g_page_shift) != p->file_page)) {
+                !uz_mapping_matches(&vma, page_base(cur), g_page_shift,
+                    (uintptr_t)p->vma_file, p->file_page, p->vma_start,
+                    p->vma_end, g_layout.vma_pgoff_ok)) {
                 *bad = cur;
                 return -5;
             }
             covered = 1;
             uz_ext_drain(mm, p);
-            page_view_mm(mm, p, off, seg, out + done, !allow_fake);
+            page_view(p, off, seg, out + done, !allow_fake);
         } else if (f_copy_in(out + done, (const void *)(uintptr_t)cur, seg)) {
             *bad = cur;
             return -5;
@@ -1265,18 +1311,23 @@ static long copy_request_image(const struct urov_z_request *q, void *mm, uint8_t
 static void page_swap_image(struct uz_page *p, uint32_t off, uint32_t len)
 {
     struct uz_image_guard guard = uz_image_lock(p);
-    uint8_t *old;
     /* User input is already in spare's new window. Merge the latest native
      * snapshot around it at the same serialization point as publication. */
     memcpy(p->spare, p->snapshot, off);
     memcpy(p->spare + off + len, p->snapshot + off + len, g_page_size - off - len);
-    old = __atomic_exchange_n(&p->image, p->spare, __ATOMIC_ACQ_REL);
+    /* Every image consumer resolves and copies its source while holding this
+     * lock, so the old image cannot escape and can become spare immediately. */
+    {
+        uint8_t *old = p->image;
+        void *old_page = p->image_page;
+        p->image = p->spare;
+        p->spare = old;
+        p->image_page = p->spare_page;
+        p->spare_page = old_page;
+    }
     p->fake_off = off;
     p->fake_len = len;
     uz_image_unlock(p, guard);
-    /* Never hold the image lock while waiting on readers. */
-    drain_readers(uz_readers_flip(&g_readers));
-    p->spare = old;
 }
 
 static uint64_t load_le64(const uint8_t *p)
@@ -1398,8 +1449,13 @@ static long ap_arm_pages(struct uz_session *s, void *mm)
     uz_mmap_write_lock(mm);
     for (i = 0; i < s->page_count; ++i) {
         struct uz_page *p = &s->pages[i];
+        struct uz_vma_view now;
 
         ret = validate_target_vma(f_find_vma(mm, p->base), p->base);
+        if (!ret) ret = uz_vma_read_locked(mm, p->base, &now);
+        if (!ret && !uz_mapping_matches(&now, p->base, g_page_shift,
+                (uintptr_t)p->vma_file, p->file_page, p->vma_start, p->vma_end,
+                g_layout.vma_pgoff_ok)) ret = -ESTALE;
         if (!ret) {
             p->want = 1;
             p->dead = 0;
@@ -1408,7 +1464,6 @@ static long ap_arm_pages(struct uz_session *s, void *mm)
         }
         if (ret < 0) break;
     }
-    if (i) flush_tlb_all();
     uz_mmap_write_unlock(mm);
     return ret == -ENOENT ? -EAGAIN : ret < 0 ? ret : 0;
 }
@@ -1432,13 +1487,9 @@ static int ap_disarm_pages(struct uz_session *s, void *mm)
             rc = ret;
             continue;
         }
-        /* Retain replay for stale faults until the broadcast TLBI finishes. */
-        __atomic_store_n(&p->armed, 2, __ATOMIC_RELEASE);
+        /* The native PTL helper completed broadcast TLBI before returning. */
+        __atomic_store_n(&p->armed, 0, __ATOMIC_RELEASE);
     }
-    flush_tlb_all();
-    for (i = 0; i < s->page_count; ++i)
-        if (__atomic_load_n(&s->pages[i].armed, __ATOMIC_RELAXED) == 2)
-            __atomic_store_n(&s->pages[i].armed, 0, __ATOMIC_RELEASE);
     uz_mmap_write_unlock(mm);
     return rc;
 }
@@ -1465,7 +1516,6 @@ static void ap_protection_update(void *mm, uint64_t start, uint64_t len, uint64_
 {
     uint64_t end = start + len;
     uint32_t i;
-    int changed = 0;
     int readable = (prot & (UZ_PROT_READ | UZ_PROT_WRITE)) != 0;
 
     if (end < start) end = ~UINT64_C(0);
@@ -1489,7 +1539,6 @@ static void ap_protection_update(void *mm, uint64_t start, uint64_t len, uint64_
         if (__atomic_load_n(&p->dead, __ATOMIC_ACQUIRE)) continue;
         ret = page_set_ap_any(mm, p->base, 0);
         if (ret >= 0) {
-            if (ret > 0) changed = 1;
             /* page_update_bits() only records `armed` when it changed the
              * entry; an already-trapped equal PTE also needs the flag. */
             __atomic_store_n(&p->armed, 1, __ATOMIC_RELEASE);
@@ -1504,7 +1553,6 @@ static void ap_protection_update(void *mm, uint64_t start, uint64_t len, uint64_
         __atomic_store_n(&p->dead, 1, __ATOMIC_RELEASE);
         __atomic_store_n(&p->armed, 0, __ATOMIC_RELEASE);
     }
-    if (changed) flush_tlb_all();
 }
 
 /* A fork of the session owner copies the trapped leaf PTE.  The child is not
@@ -1628,8 +1676,11 @@ static int uz_fetch_insns(void *mm, uint64_t pc, void *out, unsigned bytes)
         bytes > g_page_size - (pc & (g_page_size - 1U))) return -1;
     UZ_PERF_ADD(insn_fetches, 1);
     page = uz_page_for_fault(mm, pc);
-    if (page) {
-        page_view_mm(mm, page, pc & (g_page_size - 1U), bytes, out, 1);
+    /* A retired RX page executes native bytes and may have been patched.
+     * Its registration snapshot is no longer an instruction source, even
+     * when it is reading a different, still-armed page in this session. */
+    if (page && !__atomic_load_n(&page->dead, __ATOMIC_ACQUIRE)) {
+        page_view(page, pc & (g_page_size - 1U), bytes, out, 1);
         return 0;
     }
     UZ_PERF_ADD(insn_nofault, 1);
@@ -1645,7 +1696,10 @@ static struct uz_insn_memo *uz_insn_memo_acquire(void *mm, uint64_t pc)
 {
     unsigned i, first = (unsigned)(((uintptr_t)current >> 6) ^ (pc >> 2));
 
-    if (!g_insn_memo || mm != g_sess.mm) return 0;
+    /* The fault path has already resolved an owner/retained child page. A
+     * reader pins both the memo and child mm; full real-code comparison on
+     * every hit makes the same negative proof safe for either address space. */
+    if (!g_insn_memo || !mm) return 0;
     for (i = 0; i < UZ_LLSC_MEMO_SLOTS; ++i) {
         struct uz_insn_memo *memo = &g_insn_memo[(first + i) % UZ_LLSC_MEMO_SLOTS];
         uint32_t expected = 0;
@@ -2032,8 +2086,8 @@ static int uz_code_collect(uint64_t *bytes)
 
 static void uz_code_build(void)
 {
-    uint64_t bytes = 0, off = 0, addr = 0, arena;
-    unsigned i, iter, pages = 0;
+    uint64_t bytes = 0, off = 0, arena;
+    unsigned i, pages = 0;
 
     uz_code_free();
     __atomic_store_n(&g_code.complete, 1, __ATOMIC_RELEASE);
@@ -2045,35 +2099,25 @@ static void uz_code_build(void)
     g_code.arena = uz_alloc(arena);
     if (!g_code.arena) goto done;
     g_code.arena_size = arena;
-    memset(g_code.arena, 0, arena);
+    /* Later appended regions clear their own bitmap before publication. */
+    memset(g_code.arena, 0, bytes);
     for (i = 0; i < g_code.count; ++i) {
         g_code.region[i].bitmap_off = off;
         off += ((g_code.region[i].end - g_code.region[i].start) >> 2) / 8U + 1U;
     }
     g_code.arena_used = off;
-    for (iter = 0; iter < 65536U; ++iter) {
-        void *vma = f_find_vma(g_sess.mm, (unsigned long)addr);
-        uint64_t start, end, flags;
-
-        if (!vma) break;
-        if (uz_code_region_read(vma, &start, &end, &flags) || end <= addr ||
-            start >= g_user_limit)
-            break;
-        if (flags & UZ_VM_EXEC) {
-            struct uz_code_region *src = uz_code_region_find(start);
-            uint64_t page;
-
-            if (src && uz_code_range_overlaps(start, end, src)) src = 0;
-            for (page = page_base(start); page < end; page += g_page_size) {
-                if (uz_code_scan_page(g_sess.mm, page, src) < 0) {
-                    __atomic_store_n(&g_code.complete, 0, __ATOMIC_RELEASE);
-                    break;
-                }
-                ++pages;
+    /* collect captured every executable VMA under this same mmap lock. Its
+     * initial intervals cannot overlap; avoid another VMA tree/list walk. */
+    for (i = 0; i < g_code.count; ++i) {
+        struct uz_code_region *src = &g_code.region[i];
+        uint64_t page;
+        for (page = page_base(src->start); page < src->end; page += g_page_size) {
+            if (uz_code_scan_page(g_sess.mm, page, src) < 0) {
+                __atomic_store_n(&g_code.complete, 0, __ATOMIC_RELEASE);
+                break;
             }
+            ++pages;
         }
-        addr = end;
-        if (addr >= g_user_limit) break;
     }
     __atomic_store_n(&g_code.valid, 1, __ATOMIC_RELEASE);
 done:
@@ -2627,7 +2671,8 @@ static void uz_llsc_prepare(const struct pt_regs *regs, uint64_t pc,
     uint64_t ldxr_pc = 0, at, base, floor = 0, guard = 0;
     void *mm = mm_of_task(current);
 
-    memset(out, 0, sizeof(*out));
+    /* The caller initialized the scalar plan. Large payloads are populated
+     * only by a successful window walk, never read for a negative proof. */
     if (!f_copy_out || !sample) return;
     UZ_PERF_ADD(llsc_prepares, 1);
     if (sample->excl) {
@@ -2882,7 +2927,7 @@ static int uz_read_logical(void *mm, uint64_t address, uint8_t *out, unsigned le
 
         if (seg > len - done) seg = len - (unsigned)done;
         p = uz_page_for_fault(mm, cur);
-        if (p) page_view_mm(mm, p, off, seg, out + done, 0);
+        if (p) page_view(p, off, seg, out + done, 0);
         else if (f_copy_in(out + done, (const void *)(uintptr_t)cur, seg))
             return -1;
         done += seg;
@@ -2910,15 +2955,7 @@ static int uz_write_live(void *mm, uint64_t address, const uint8_t *data, unsign
         {
             struct uz_page *p = uz_page_for_fault(mm, cur);
 
-            if (p) {
-                if (mm == g_sess.mm) {
-                    page_store_bytes(p, off, data + done, seg);
-                } else {
-                    struct uz_shadow *sh = uz_shadow_get(mm, p->index);
-
-                    if (sh) uz_shadow_store(sh, off, data + done, seg);
-                }
-            }
+            if (p) page_store_bytes(p, off, data + done, seg);
         }
         done += seg;
     }
@@ -2931,7 +2968,6 @@ static int uz_write_live(void *mm, uint64_t address, const uint8_t *data, unsign
 static void uz_rearm_written(void *mm, uint64_t address, unsigned len)
 {
     uint64_t done = 0;
-    int changed = 0;
 
     while (done < len) {
         uint64_t cur = address + done;
@@ -2942,13 +2978,10 @@ static void uz_rearm_written(void *mm, uint64_t address, unsigned len)
         if (seg > len - done) seg = len - (unsigned)done;
         p = uz_page_for_fault(mm, cur);
         if (p && !__atomic_load_n(&p->gone, __ATOMIC_ACQUIRE)) {
-            int ret = page_set_ap_any(mm, page, 0);
-
-            if (ret > 0) changed = 1;
+            (void)page_set_ap_any(mm, page, 0);
         }
         done += seg;
     }
-    if (changed) flush_tlb_all();
 }
 
 static uint64_t uz_atomic_mask(unsigned size)
@@ -3264,14 +3297,6 @@ static inline void uz_mdscr_write(uint64_t value)
     __asm__ volatile("isb" : : : "memory");
 }
 
-static void uz_tlb_flush_local(uint64_t va)
-{
-    __asm__ volatile("dsb ishst" : : : "memory");
-    __asm__ volatile("tlbi vae1, %0" : : "r"(va >> 12) : "memory");
-    __asm__ volatile("dsb ish" : : : "memory");
-    __asm__ volatile("isb" : : : "memory");
-}
-
 static struct uz_replay *uz_replay_current(void)
 {
     uint32_t i;
@@ -3306,7 +3331,7 @@ static void uz_replay_publish(struct uz_replay *r, uint32_t n)
         if (r->mm == g_sess.mm) {
             page_store_bytes(p, start, p->post + start, off - start);
         } else {
-            struct uz_shadow *sh = uz_shadow_get(r->mm, p->index);
+            struct uz_shadow *sh = uz_shadow_find(r->mm, p->index);
 
             if (sh) uz_shadow_store(sh, start, p->post + start, off - start);
         }
@@ -3318,7 +3343,6 @@ static void uz_replay_publish(struct uz_replay *r, uint32_t n)
 static void uz_replay_end(struct uz_replay *r, int publish)
 {
     uint32_t i;
-    int changed = 0;
 
     for (i = 0; i < r->npages; ++i) {
         struct uz_page *p = page_by_index(r->index[i]);
@@ -3331,9 +3355,8 @@ static void uz_replay_end(struct uz_replay *r, int publish)
         struct uz_page *p = page_by_index(r->index[i]);
 
         if (!p) continue;
-        if (page_set_ap_any(r->mm, r->page[i], 0) > 0) changed = 1;
+        (void)page_set_ap_any(r->mm, r->page[i], 0);
     }
-    if (changed) flush_tlb_all();
     memset(r, 0, sizeof(*r));
     __atomic_sub_fetch(&g_replay_active, 1, __ATOMIC_RELEASE);
 }
@@ -3391,10 +3414,9 @@ static int uz_replay_begin(struct pt_regs *regs, void *mm, struct uz_page *p, ui
         __atomic_store_n(&p->replay, 0, __ATOMIC_RELEASE);
         goto fail;
     }
-    uz_tlb_flush_local(page);
     if (f_copy_in(p->pre, (const void *)(uintptr_t)page, g_page_size)) {
         if (g_verbose) pr_info("urov-z: replay pre read failed\n");
-        if (page_set_ap_any(mm, page, 0) > 0) flush_tlb_all();
+        (void)page_set_ap_any(mm, page, 0);
         __atomic_store_n(&p->replay, 0, __ATOMIC_RELEASE);
         goto fail;
     }
@@ -3861,7 +3883,7 @@ static void uz_copy_mm_after(hook_fargs2_t *args, void *udata)
             struct uz_shadow *sh;
 
             if (__atomic_load_n(&p->gone, __ATOMIC_ACQUIRE)) continue;
-            sh = uz_shadow_get(child, p->index);
+            sh = uz_shadow_create(child, p->index);
             if (!sh) break;
             if (held) { sh->mm_ref = held; held = 0; }
             if (!sh->page.want || sh->page.dead) continue;
@@ -3877,10 +3899,10 @@ static void uz_copy_mm_after(hook_fargs2_t *args, void *udata)
                 __atomic_store_n(&g_degraded, 1, __ATOMIC_RELEASE);
             uz_mmap_write_unlock(child);
         }
-        flush_tlb_all();
         if (held) f_mmput(held);
     }
     uz_reader_exit(&g_readers, ref);
+    uz_publish_shadow_index(child);
 }
 
 /* Emulate one load at `pc`: serve the bytes from the registered page images
@@ -3938,7 +3960,10 @@ static int uz_emulate_load(struct pt_regs *regs, uint64_t pc, uint32_t opcode,
         struct uz_sample sample;
 
         memset(&sample, 0, sizeof(sample));
-        memset(llsc, 0, sizeof(*llsc));
+        /* Reset control fields once. pend/model/fp are guarded by npend,
+         * win and fp_valid and are filled before use; clearing all of them
+         * on every ordinary read needlessly writes over a KiB of stack. */
+        __builtin_memset(llsc, 0, __builtin_offsetof(struct uz_llsc, pend));
         sample.address = load.address;
         if (load.excl) {
             /* The trapped instruction is itself the exclusive load, so the
@@ -3959,8 +3984,8 @@ static int uz_emulate_load(struct pt_regs *regs, uint64_t pc, uint32_t opcode,
         /* Resolve again after the proof; mremap may have published a new
          * index. Descriptor slots and their buffers remain stable. */
         uz_ext_drain(mm, read_page);
-        page_view_mm(mm, read_page, address & (g_page_size - 1U),
-                     (unsigned)total, bytes, !use_fake);
+        page_view(read_page, address & (g_page_size - 1U),
+                  (unsigned)total, bytes, !use_fake);
         covered = 1;
         UZ_PERF_ADD(single_page, 1);
     } else {
@@ -4154,7 +4179,6 @@ serve:
                 if (page_set_ap_any(mm, page_base(far), 1) >= 0) {
                     __atomic_store_n(&wp->dead, 1, __ATOMIC_RELEASE);
                     __atomic_store_n(&wp->armed, 0, __ATOMIC_RELEASE);
-                    flush_tlb_all();
                 }
             }
         }
@@ -4168,7 +4192,6 @@ serve:
         struct uz_llsc llsc;
         int emulated = -1;
 
-        memset(&llsc, 0, sizeof(llsc));
         if (!page || !__atomic_load_n(&page->armed, __ATOMIC_ACQUIRE)) {
             uz_step_cancel();
             goto out;
@@ -4276,9 +4299,7 @@ static void uz_mm_fault_after(hook_fargs4_t *args, void *udata)
                 ret = ap_shadow_rearm(mm, page, args->local.data3, args->local.data4,
                                       args->local.data5, args->local.data6);
         }
-        if (ret > 0)
-            flush_tlb_all();
-        else if (ret < 0 && ret != -ENOENT)
+        if (ret < 0 && ret != -ENOENT)
             __atomic_store_n(&g_degraded, 1, __ATOMIC_RELEASE);
         uz_reader_exit(&g_readers, ref);
         return;
@@ -4327,7 +4348,6 @@ static void uz_mm_fault_after(hook_fargs4_t *args, void *udata)
                 uz_code_scan_fault_page(mm, page);
         }
     }
-    if (ret > 0) flush_tlb_all();
     if (ret < 0 && ret != -ENOENT)
         __atomic_store_n(&g_degraded, 1, __ATOMIC_RELEASE);
     uz_reader_exit(&g_readers, ref);
@@ -4350,11 +4370,17 @@ static void session_free_storage(void)
     if (g_retired_count && g_sess.pages)
         for (i = 0; i < g_retired_count; ++i) g_retired[i] = g_sess.pages[i].base;
     uz_shadow_free_all();
+    uz_free(g_shadow_index);
+    uz_free(g_shadow_index_spare);
+    g_shadow_index = g_shadow_index_spare = 0;
     uz_free(g_shadow_arena);
     g_shadow_arena = 0;
     uz_free(g_shadow);
     g_shadow = 0;
     g_shadow_max = 0;
+    uz_free(g_child_mms);
+    g_child_mms = 0;
+    g_child_mm_capacity = 0;
     uz_free(g_sess.pages);
     uz_free(g_sess.index);
     uz_free(g_sess.index_spare);
@@ -4515,7 +4541,9 @@ static long do_register(struct urov_z_request *q)
         };
     }
 
-    g_sess.pages = uz_alloc(n * sizeof(*g_sess.pages));
+    /* Keep the immutable inverse map in the same allocation. Address index
+     * rebuilds after mremap never change descriptor slots or caller indices. */
+    g_sess.pages = uz_alloc(n * (sizeof(*g_sess.pages) + sizeof(uint32_t)));
     g_sess.index = uz_alloc(sizeof(*g_sess.index) + n * sizeof(struct uz_page_key));
     g_sess.index_spare = uz_alloc(sizeof(*g_sess.index) + n * sizeof(struct uz_page_key));
     /* RX needs image/spare/snapshot only. The four write/replay buffers are
@@ -4537,18 +4565,31 @@ static long do_register(struct urov_z_request *q)
         g_shadow_max = (uint32_t)slots;
     }
     if (g_shadow_max) {
+        unsigned long index_bytes = sizeof(*g_shadow_index) +
+                                    (unsigned long)g_shadow_max * sizeof(struct uz_shadow_key);
+        g_child_mm_capacity = 2;
+        while (g_child_mm_capacity < 2U * g_shadow_max) g_child_mm_capacity <<= 1;
+        g_child_mms = uz_alloc((unsigned long)g_child_mm_capacity * sizeof(*g_child_mms));
+        if (g_child_mms)
+            memset(g_child_mms, 0, (unsigned long)g_child_mm_capacity * sizeof(*g_child_mms));
         g_shadow = uz_alloc((unsigned long)g_shadow_max * sizeof(*g_shadow));
         g_shadow_arena = uz_alloc_buffer((unsigned long)(2ULL * g_shadow_max * g_page_size),
                                          f_vmalloc != 0);
+        g_shadow_index = uz_alloc(index_bytes);
+        g_shadow_index_spare = uz_alloc(index_bytes);
+        if (g_shadow_index) g_shadow_index->count = 0;
+        if (g_shadow_index_spare) g_shadow_index_spare->count = 0;
     }
     if (g_shadow) memset(g_shadow, 0, (size_t)g_shadow_max * sizeof(*g_shadow));
     g_shadow_used = 0;
-    if (!g_sess.pages || !g_sess.arena || (g_shadow_max && (!g_shadow || !g_shadow_arena)) ||
+    if (!g_sess.pages || !g_sess.arena || (g_shadow_max &&
+        (!g_shadow || !g_shadow_arena || !g_shadow_index || !g_shadow_index_spare || !g_child_mms)) ||
         !g_sess.index || !g_sess.index_spare) {
         ret = -ENOMEM;
         goto fail;
     }
     memset(g_sess.pages, 0, n * sizeof(*g_sess.pages));
+    g_sess.descriptor_slots = (uint32_t *)(g_sess.pages + n);
     g_sess.page_count = n;
     g_sess.index->count = n;
     for (i = 0; i < n; ++i) {
@@ -4559,33 +4600,57 @@ static long do_register(struct urov_z_request *q)
         g_sess.index->keys[i].base = d->base;
         g_sess.index->keys[i].slot = i;
         p->index = d->reserved;
+        g_sess.descriptor_slots[p->index] = i;
         p->flags = d->flags;
         p->image = g_sess.arena + (unsigned long)g_page_buffers * i * g_page_size;
         p->spare = p->image + g_page_size;
         p->snapshot = p->spare + g_page_size;
+        if (f_vmalloc && f_vmalloc_to_page) {
+            p->image_page = f_vmalloc_to_page(p->image);
+            p->spare_page = f_vmalloc_to_page(p->spare);
+            p->snapshot_page = f_vmalloc_to_page(p->snapshot);
+        }
         if (g_experimental_writes) {
             p->pre = p->snapshot + g_page_size;
             p->post = p->pre + g_page_size;
             p->ext_pre = p->post + g_page_size;
             p->ext_buf = p->ext_pre + g_page_size;
         }
-        uz_mmap_write_lock(mm);
-        {
-            void *vma = f_find_vma(mm, p->base);
-
+    }
+    /* Sorted descriptors often share one VMA. Validate/capture under one read
+     * lock, without keeping any VMA pointer across the subsequent GUP copies. */
+    uz_read_lock(mm);
+    {
+        void *vma = 0;
+        uint64_t end = 0;
+        ret = 0;
+        for (i = 0; i < n; ++i) {
+            struct uz_page *p = &g_sess.pages[i];
+            if (!vma || p->base >= end) {
+                vma = f_find_vma(mm, p->base);
+                end = vma ? *(uint64_t *)((char *)vma + g_layout.vma_end) : 0;
+            }
             ret = validate_target_vma(vma, p->base);
-            if (!ret) uz_capture_vma(p, vma);
+            if (ret) break;
+            uz_capture_vma(p, vma);
         }
-        uz_mmap_write_unlock(mm);
-        if (ret) goto fail;
-        ret = page_build_image(p, d, mm, q->page_count ? 0 : q);
+    }
+    uz_read_unlock(mm);
+    if (ret) goto fail;
+    for (i = 0; i < n; ++i) {
+        ret = page_build_image(&g_sess.pages[i], &descs[i], mm, q->page_count ? 0 : q);
         if (ret) goto fail;
     }
 
     /* Optional acceleration: lack of memory must not reduce coverage. */
     g_insn_memo = uz_alloc(UZ_LLSC_MEMO_SLOTS * sizeof(*g_insn_memo));
-    if (g_insn_memo)
-        memset(g_insn_memo, 0, UZ_LLSC_MEMO_SLOTS * sizeof(*g_insn_memo));
+    if (g_insn_memo) {
+        /* words==0 makes the payload unreadable until a complete scan has
+         * filled it. Do not clear the one-MiB saved/probe scratch area. */
+        for (i = 0; i < UZ_LLSC_MEMO_SLOTS; ++i)
+            __builtin_memset(&g_insn_memo[i], 0,
+                             __builtin_offsetof(struct uz_insn_memo, saved));
+    }
 
     /* From the first AP[1] edit on, a racing reader must have a valid
      * replay view. Enable fake values only after the complete set is armed. */
@@ -4686,6 +4751,71 @@ static long do_set_page(struct urov_z_request *q)
     return 0;
 }
 
+/* A batch is failure-atomic through validation/staging, then publishes each
+ * page under its own image lock. It is not a cross-page read transaction.
+ * Spare belongs exclusively to this serialized control operation; failures
+ * may dirty spare but never change a published image or generation. */
+static long do_set_pages(struct urov_z_request *q)
+{
+    struct uz_update_desc *updates;
+    uint64_t seen[UROV_Z_MAX_PAGES / 64U];
+    uint32_t i, n = q->page_count;
+    long ret = 0;
+
+    if (!session_owned() || q->session != 1) return -ENOENT;
+    if (__atomic_load_n(&g_suspend, __ATOMIC_ACQUIRE)) return -EBUSY;
+    if (q->flags || q->reserved || q->reserved2 || q->session_flags ||
+        !n || n > UROV_Z_MAX_UPDATES || n > g_sess.page_count ||
+        q->page_stride != sizeof(*updates) ||
+        !uz_user_range(q->pages_addr, (uint64_t)n * sizeof(*updates))) return -EINVAL;
+    if (q->expected_generation != g_sess.generation) return -EAGAIN;
+    updates = uz_alloc((unsigned long)n * sizeof(*updates));
+    if (!updates) return -ENOMEM;
+    memset(seen, 0, sizeof(seen));
+    if (f_copy_in(updates, (const void *)(uintptr_t)q->pages_addr, n * sizeof(*updates))) {
+        ret = -EFAULT;
+        goto out;
+    }
+    for (i = 0; i < n; ++i) {
+        struct uz_update_desc *u = &updates[i];
+        struct uz_page *p;
+        unsigned len = u->length ? u->length : g_page_size;
+        if (u->reserved || u->index >= g_sess.page_count || !valid_window(u->offset, len) ||
+            !uz_user_range(u->fake_addr, len)) { ret = -EINVAL; goto out; }
+        p = &g_sess.pages[g_sess.descriptor_slots[u->index]];
+        if (seen[u->index / 64U] & (UINT64_C(1) << (u->index & 63U))) {
+            ret = -EINVAL;
+            goto out;
+        }
+        seen[u->index / 64U] |= UINT64_C(1) << (u->index & 63U);
+        if (__atomic_load_n(&p->dead, __ATOMIC_ACQUIRE) ||
+            __atomic_load_n(&p->gone, __ATOMIC_ACQUIRE)) { ret = -ESTALE; goto out; }
+        if (p->flags != UROV_Z_PAGE_SRC_USER) { ret = -EOPNOTSUPP; goto out; }
+        u->length = len;
+    }
+    for (i = 0; i < n; ++i) {
+        struct uz_update_desc *u = &updates[i];
+        struct uz_page *p = page_by_index(u->index);
+        uz_ext_drain(g_sess.mm, p);
+        ret = copy_user_image(g_sess.mm, u->fake_addr, p->spare + u->offset, u->length);
+        if (ret) goto out;
+    }
+    /* A foreign writer may have retired a page while its source faulted in. */
+    for (i = 0; i < n; ++i) {
+        struct uz_page *p = page_by_index(updates[i].index);
+        if (!p || __atomic_load_n(&p->dead, __ATOMIC_ACQUIRE) ||
+            __atomic_load_n(&p->gone, __ATOMIC_ACQUIRE)) { ret = -ESTALE; goto out; }
+    }
+    for (i = 0; i < n; ++i) {
+        struct uz_update_desc *u = &updates[i];
+        page_swap_image(page_by_index(u->index), u->offset, u->length);
+    }
+    set_reply(q);
+out:
+    uz_free(updates);
+    return ret;
+}
+
 static uint32_t armed_pages(void)
 {
     uint32_t i, n = 0;
@@ -4784,6 +4914,7 @@ static long dispatch(struct urov_z_request *q, unsigned cmd)
     case UROV_Z_REGISTER: ret = do_register(q); break;
     case UROV_Z_SET: ret = do_set(q); break;
     case UROV_Z_SET_PAGE: ret = do_set_page(q); break;
+    case UROV_Z_SET_PAGES: ret = do_set_pages(q); break;
     case UROV_Z_STATUS: ret = do_status(q, 1); break;
     case UROV_Z_DEACTIVATE: ret = do_deactivate(q); break;
     default: ret = -EINVAL; break;
@@ -4872,11 +5003,18 @@ static void uz_vm_readv_before(hook_fargs6_t *args, void *udata)
     uint64_t ref;
     void *mm;
     (void)udata;
+    args->local.data0 = 0;
     if (!g_pin_ok) return;
     ref = session_get_any();
     if (!ref) return;
     mm = uz_readv_mm(sys_arg(args, 0));
     if (!mm) {
+        uz_reader_exit(&g_readers, ref);
+        return;
+    }
+    /* Unrelated process_vm_readv calls should not consume a readv slot or a
+     * reader epoch merely because another process has an active session. */
+    if (mm != g_sess.mm && !uz_child_known(mm)) {
         uz_reader_exit(&g_readers, ref);
         return;
     }
@@ -4889,6 +5027,7 @@ static void uz_vm_readv_before(hook_fargs6_t *args, void *udata)
     }
     rec->reader = ref;
     rec->allow = !__atomic_load_n(&g_suspend, __ATOMIC_ACQUIRE);
+    args->local.data0 = (uint64_t)(uintptr_t)rec;
 }
 
 /* Every replacement is a fresh order-0 page. PIN uses Linux's grab/unpin
@@ -4919,9 +5058,7 @@ static void uz_pin_after(hook_fargs8_t *args, void *udata)
         uint64_t base = (start & ~((uint64_t)g_page_size - 1U)) +
                         (uint64_t)i * g_page_size;
         struct uz_page *p;
-        struct uz_shadow *sh = 0;
-        uint8_t *view;
-        void *src, *copy;
+            void *src, *copy;
 
         p = (mm == g_sess.mm) ? page_find(base) : uz_page_for_fault(mm, base);
         if (!p || __atomic_load_n(&p->dead, __ATOMIC_ACQUIRE)) continue;
@@ -4929,17 +5066,13 @@ static void uz_pin_after(hook_fargs8_t *args, void *udata)
          * carries the trap; otherwise the native page is the honest answer. */
         if (mm != g_sess.mm && !uz_trap_leaf(mm, base)) continue;
         uz_ext_drain(mm, p);
-        if (mm != g_sess.mm) sh = uz_shadow_find(mm, p->index);
         copy = uz_alloc_order0(&g_page_allocator);
         if (!copy) { UZ_HEALTH_ADD(gup_alloc_failures); goto failed; }
         {
-            struct uz_page *source = sh ? &sh->page : p;
-            struct uz_image_guard guard = uz_image_lock(source);
-            view = rec->allow ? (sh ? sh->page.image : p->image)
-                              : (sh ? sh->page.snapshot : p->snapshot);
-            src = f_vmalloc_to_page ? f_vmalloc_to_page(view) : 0;
+            struct uz_image_guard guard = uz_image_lock(p);
+            src = rec->allow ? p->image_page : p->snapshot_page;
             if (src) f_copy_highpage(copy, src);
-            uz_image_unlock(source, guard);
+            uz_image_unlock(p, guard);
         }
         if (!src) { f_put_page(copy); goto failed; }
         if (g_remote_get) {
@@ -4972,9 +5105,8 @@ failed:
 
 static void uz_vm_readv_after(hook_fargs6_t *args, void *udata)
 {
-    (void)args;
     (void)udata;
-    uz_readv_rec_clear(current);
+    uz_readv_rec_clear((struct uz_readv_rec *)(uintptr_t)args->local.data0);
 }
 
 /* Slow-GUP fallback: a foreign write fault had to drop the AP[1] trap so the
@@ -4990,7 +5122,6 @@ static void uz_gup_slow_after(hook_fargs8_t *args, void *udata)
     long got = (long)args->ret;
     unsigned i;
     uint64_t ref;
-    int changed = 0;
 
     (void)udata;
     if (got <= 0 || !g_gup_slow_hooked) return;
@@ -5006,16 +5137,13 @@ static void uz_gup_slow_after(hook_fargs8_t *args, void *udata)
         uint64_t base = (start & ~((uint64_t)g_page_size - 1U)) +
                         (uint64_t)i * g_page_size;
         struct uz_page *p = page_find(base);
-        int ret;
 
         if (!p || __atomic_load_n(&p->gone, __ATOMIC_ACQUIRE)) continue;
         if (!__atomic_load_n(&p->armed, __ATOMIC_ACQUIRE)) continue;
         (void)uz_ext_capture(mm, p, base);
         if (__atomic_load_n(&p->dead, __ATOMIC_ACQUIRE)) continue;
-        ret = page_set_ap_any(mm, base, 0);
-        if (ret > 0) changed = 1;
+        (void)page_set_ap_any(mm, base, 0);
     }
-    if (changed) flush_tlb_all();
     uz_reader_exit(&g_readers, ref);
 }
 
@@ -5043,7 +5171,7 @@ static void uz_kread_overlay(uint64_t remote, void *buf, uint64_t len, int allow
         if (p && !__atomic_load_n(&p->dead, __ATOMIC_ACQUIRE) &&
             (owner || uz_trap_leaf(mm, page))) {
             uz_ext_drain(mm, p);
-            page_view_mm(mm, p, off, seg, out, !allow_fake);
+            page_view(p, off, seg, out, !allow_fake);
         }
         remote += seg;
         out += seg;
@@ -5067,12 +5195,8 @@ static void uz_kwrite_overlay(uint64_t remote, const void *buf, uint64_t len,
         if (p && (owner || uz_trap_leaf(mm, page))) {
             if (!g_experimental_writes) {
                 uz_retire_written_page(mm, p, remote);
-            } else if (mm == g_sess.mm) {
-                page_store_bytes(p, off, src, seg);
             } else {
-                struct uz_shadow *sh = uz_shadow_get(mm, p->index);
-
-                if (sh) uz_shadow_store(sh, off, src, seg);
+                page_store_bytes(p, off, src, seg);
             }
         }
         remote += seg;
@@ -5112,6 +5236,10 @@ static void uz_kread_after(hook_fargs6_t *args, void *udata)
     if (!owner && (!overlay_live())) return;
     ref = owner ? session_get_mm(mm) : session_get_any();
     if (!ref) return;
+    if (!owner && !uz_child_known(mm)) {
+        uz_reader_exit(&g_readers, ref);
+        return;
+    }
     if (flags & 0x1U /* FOLL_WRITE */) {
         /* A kernel-assisted writer (ptrace POKE, /proc/<pid>/mem) bypasses
          * the EL0 store fault.  The live page already holds the bytes by the
@@ -5171,6 +5299,10 @@ static void uz_gup_after(hook_fargs4_t *args, void *udata)
     owner = mm == __atomic_load_n(&g_owner, __ATOMIC_ACQUIRE);
     ref = owner ? session_get_mm(mm) : session_get_any();
     if (!ref) return;
+    if (!owner && !uz_child_known(mm)) {
+        uz_reader_exit(&g_readers, ref);
+        return;
+    }
     /* A registered page is a data source for vmsplice()/pipe and that path asks
      * GUP without FOLL_WRITE.  FOLL_WRITE marks a real write destination (for
      * example read() or O_DIRECT into a writable mapping): the bytes must reach
@@ -5183,9 +5315,7 @@ static void uz_gup_after(hook_fargs4_t *args, void *udata)
         uint64_t va = (uint64_t)start + (uint64_t)i * g_page_size;
         uint64_t page = page_base(va);
         struct uz_page *p = uz_page_for_fault(mm, va);
-        struct uz_shadow *sh = 0;
         void *src, *fake;
-        int allow_fake = 1;
 
         if (!p) continue;
         if (!owner && !uz_trap_leaf(mm, page)) continue;
@@ -5202,23 +5332,20 @@ static void uz_gup_after(hook_fargs4_t *args, void *udata)
              * page, never through the PTE, so re-arming here is safe. */
             if (owner && mm == g_sess.mm) {
                 (void)uz_ext_capture(mm, p, page);
-                if (page_set_ap_any(mm, page, 0) > 0) flush_tlb_all();
-            } else if (!owner && page_set_ap_any(mm, page, 0) > 0) {
-                flush_tlb_all();
+                (void)page_set_ap_any(mm, page, 0);
+            } else if (!owner) {
+                (void)page_set_ap_any(mm, page, 0);
             }
             continue;
         }
         uz_ext_drain(mm, p);
-        if (!owner) sh = uz_shadow_find(mm, p->index);
         fake = uz_alloc_order0(&g_page_allocator);
         if (!fake) { UZ_HEALTH_ADD(gup_alloc_failures); goto failed; }
         {
-            struct uz_page *source = sh ? &sh->page : p;
-            struct uz_image_guard guard = uz_image_lock(source);
-            src = f_vmalloc_to_page(sh ? sh->page.image :
-                                    (allow_fake ? p->image : p->snapshot));
+            struct uz_image_guard guard = uz_image_lock(p);
+            src = p->image_page;
             if (src) f_copy_highpage(fake, src);
-            uz_image_unlock(source, guard);
+            uz_image_unlock(p, guard);
         }
         if (!src) { f_put_page(fake); goto failed; }
         if (pages[i]) f_put_page(pages[i]);
@@ -5227,8 +5354,8 @@ static void uz_gup_after(hook_fargs4_t *args, void *udata)
          * if anything dropped it, restore it before the caller returns. */
         if (__atomic_load_n(&p->armed, __ATOMIC_ACQUIRE) &&
             !__atomic_load_n(&p->dead, __ATOMIC_ACQUIRE) &&
-            !uz_trap_leaf(mm, page) && page_set_ap_any(mm, page, 0) > 0)
-            flush_tlb_all();
+            !uz_trap_leaf(mm, page))
+            (void)page_set_ap_any(mm, page, 0);
     }
     uz_reader_exit(&g_readers, ref);
     return;
@@ -5352,7 +5479,7 @@ static int child_range_overlaps(void *mm, uint64_t start, uint64_t len)
     start &= (UINT64_C(1) << 56) - 1;
     end = start + len;
     if (end < start) end = ~UINT64_C(0);
-    for (i = 0; i < g_shadow_max; ++i) {
+    for (i = 0; i < __atomic_load_n(&g_shadow_used, __ATOMIC_ACQUIRE); ++i) {
         struct uz_shadow *sh = &g_shadow[i];
         uint64_t base = __atomic_load_n(&sh->page.base, __ATOMIC_ACQUIRE);
         if (__atomic_load_n(&sh->used, __ATOMIC_ACQUIRE) == 1 && sh->mm == mm &&
@@ -5637,7 +5764,6 @@ static void uz_child_protection_update(void *mm, uint64_t start, uint64_t len,
 {
     uint64_t end = start + len, cur;
     uint64_t ref;
-    int changed = 0;
 
     if (!mm || mm == g_sess.mm || !len || end < start) return;
     ref = session_get_any();
@@ -5663,10 +5789,8 @@ static void uz_child_protection_update(void *mm, uint64_t start, uint64_t len,
             if (__atomic_load_n(&p->dead, __ATOMIC_ACQUIRE)) continue;
             ret = page_set_ap_any(mm, cur, 0);
             if (ret >= 0) __atomic_store_n(&p->armed, 1, __ATOMIC_RELEASE);
-            if (ret > 0) changed = 1;
         }
     }
-    if (changed) flush_tlb_all();
     uz_reader_exit(&g_readers, ref);
 }
 
@@ -5677,6 +5801,7 @@ static void uz_child_mapping_update(void *mm, int kind, hook_fargs6_t *args)
     uint64_t start = sys_arg(args, 0), len = sys_arg(args, 1), end = start + len;
     uint64_t dst = args->ret, new_len = sys_arg(args, 2), ref;
     uint32_t i;
+    int changed = 0;
 
     if (kind != UZ_GATE_MUNMAP && kind != UZ_GATE_MREMAP && kind != UZ_GATE_MMAP &&
         kind != UZ_GATE_REMAP_FILE_PAGES)
@@ -5685,7 +5810,7 @@ static void uz_child_mapping_update(void *mm, int kind, hook_fargs6_t *args)
     if (!len || end < start) return;
     ref = session_get_any();
     if (!ref) return;
-    for (i = 0; i < g_shadow_max; ++i) {
+    for (i = 0; i < __atomic_load_n(&g_shadow_used, __ATOMIC_ACQUIRE); ++i) {
         struct uz_shadow *sh = &g_shadow[i];
         struct uz_page *p = &sh->page;
         uint64_t base;
@@ -5697,18 +5822,21 @@ static void uz_child_mapping_update(void *mm, int kind, hook_fargs6_t *args)
         retire = base >= start && base < end;
         if (kind == UZ_GATE_MREMAP) {
             if (retire && base - start < new_len) {
+                if (dst != start) changed = 1;
                 __atomic_store_n(&p->base, dst + (base - start), __ATOMIC_RELEASE);
                 continue;
             }
             if (dst != start && base >= dst && base - dst < new_len) retire = 1;
         }
         if (retire) {
+            changed = 1;
             __atomic_store_n(&p->want, 0, __ATOMIC_RELEASE);
             __atomic_store_n(&p->armed, 0, __ATOMIC_RELEASE);
             __atomic_store_n(&p->gone, 1, __ATOMIC_RELEASE);
         }
     }
     uz_reader_exit(&g_readers, ref);
+    if (changed) uz_publish_shadow_index(mm);
 }
 
 /* An executable mapping created or made executable after REGISTER was not in
@@ -6630,6 +6758,7 @@ long urov_z_backend_init(const char *args)
     }
     if (g_kread_hooked) g_caps |= UROV_Z_CAP_REMOTE_VM;
     if (g_pin_ok) g_caps |= UROV_Z_CAP_READV;
+    g_caps |= UROV_Z_CAP_SET_PAGES;
     if (g_gup_hooked) g_caps |= UROV_Z_CAP_GUP;
     if (g_ss_ok) g_caps |= UROV_Z_CAP_STEP;
     if (g_copymm_hooked && g_fork_copies) g_caps |= UROV_Z_CAP_FORK_SNAPSHOT;

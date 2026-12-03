@@ -6,6 +6,7 @@ extern "C" {
 #endif
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <sys/types.h>
 
@@ -117,6 +118,25 @@ typedef struct {
 
 // memory code patch
 int DobbyCodePatch(void *address, uint8_t *buffer, uint32_t buffer_size);
+
+#if defined(__ANDROID__) || defined(__linux__)
+typedef struct {
+  void *address;
+  const uint8_t *buffer;
+  uint32_t buffer_size;
+} DobbyCodePatchItem;
+
+// Explicit same-page batch: all destinations must be nonempty, nonoverlapping
+// ranges within one runtime page. Inputs may be in any order. The descriptor
+// array and all source buffers must be readable/stable and must not overlap any
+// destination. Invalid parameters are rejected before permissions or bytes change.
+// The caller must isolate execution and concurrent patching for the entire call;
+// this does not make a batch atomic or add thread safety to DobbyHook.
+// On success, the page is RX. If restoring RX fails, bytes have already changed,
+// the cache is still flushed, and -1 is returned; the page may remain RWX. This
+// function does not roll back writes or restore a different original protection.
+int DobbyCodePatchBatch(const DobbyCodePatchItem *items, size_t count);
+#endif
 
 // function inline hook
 int DobbyHook(void *address, void *fake_func, void **out_origin_func);
